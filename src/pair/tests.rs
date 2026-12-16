@@ -388,3 +388,145 @@ fn test_pair_method_existence() {
     // Other methods
     let _: EitherOrBoth<&A, &B> = pair.as_ref();
 }
+
+#[test]
+fn test_from_pair_into_either_or_both() {
+    // From left only (uncached)
+    let pair = Pair::<Small, Large>::from_left(Small(42));
+    assert_eq!(EitherOrBoth::from(pair), EitherOrBoth::Left(Small(42)));
+
+    // From left with cached right
+    let pair = Pair::<Small, Large>::from_left(Small(42));
+    let _ = pair.right();
+    assert_eq!(
+        EitherOrBoth::from(pair),
+        EitherOrBoth::Both(Small(42), Large(42))
+    );
+
+    // From right only (uncached)
+    let pair = Pair::<Small, Large>::from_right(Large(200));
+    assert_eq!(EitherOrBoth::from(pair), EitherOrBoth::Right(Large(200)));
+
+    // From right with cached left
+    let pair = Pair::<Small, Large>::from_right(Large(200));
+    let _ = pair.try_left();
+    assert_eq!(
+        EitherOrBoth::from(pair),
+        EitherOrBoth::Both(Small(200), Large(200))
+    );
+}
+
+#[test]
+fn test_try_extract_drop_and_panic_safety() {
+    use ::std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let converter = fn_converter(
+        |r: &String| -> Result<String, &'static str> {
+            match r.as_str() {
+                "err" => Err("to_left_error"),
+                "panic" => panic!("to_left_panic"),
+                _ => Ok(format!("left:{r}")),
+            }
+        },
+        |l: &String| -> Result<String, &'static str> {
+            match l.as_str() {
+                "err" => Err("to_right_error"),
+                "panic" => panic!("to_right_panic"),
+                _ => Ok(format!("right:{l}")),
+            }
+        },
+    );
+
+    // Extract left when conversion succeeds (uncached)
+    let mut pair = Pair::from_left_conv(String::from("val"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_left_with(|l| converter.convert_to_right(l)) },
+        Ok(Some(String::from("val")))
+    );
+    assert_eq!(pair.left_opt(), None);
+    assert_eq!(pair.right_opt(), Some(&String::from("right:val")));
+
+    // Extract left when right is already cached
+    let mut pair = Pair::from_left_conv(String::from("val"), converter.clone());
+    assert_eq!(pair.try_right(), Ok(&String::from("right:val")));
+    assert_eq!(
+        unsafe {
+            pair.try_extract_left_with(|_| -> Result<String, &'static str> {
+                unreachable!("cached right value should be reused")
+            })
+        },
+        Ok(Some(String::from("val")))
+    );
+    assert_eq!(pair.left_opt(), None);
+    assert_eq!(pair.right_opt(), Some(&String::from("right:val")));
+
+    // Extract right when conversion succeeds (uncached)
+    let mut pair = Pair::from_right_conv(String::from("val"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_right_with(|r| converter.convert_to_left(r)) },
+        Ok(Some(String::from("val")))
+    );
+    assert_eq!(pair.right_opt(), None);
+    assert_eq!(pair.left_opt(), Some(&String::from("left:val")));
+
+    // Extract right when left is already cached
+    let mut pair = Pair::from_right_conv(String::from("val"), converter.clone());
+    assert_eq!(pair.try_left(), Ok(&String::from("left:val")));
+    assert_eq!(
+        unsafe {
+            pair.try_extract_right_with(|_| -> Result<String, &'static str> {
+                unreachable!("cached left value should be reused")
+            })
+        },
+        Ok(Some(String::from("val")))
+    );
+    assert_eq!(pair.right_opt(), None);
+    assert_eq!(pair.left_opt(), Some(&String::from("left:val")));
+
+    // Extract left when conversion returns Err (original value preserved)
+    let mut pair = Pair::from_left_conv(String::from("err"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_left_with(|l| converter.convert_to_right(l)) },
+        Err("to_right_error")
+    );
+    assert_eq!(pair.left_opt(), Some(&String::from("err")));
+    assert_eq!(pair.right_opt(), None);
+
+    // Extract right when conversion returns Err (original value preserved)
+    let mut pair = Pair::from_right_conv(String::from("err"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_right_with(|r| converter.convert_to_left(r)) },
+        Err("to_left_error")
+    );
+    assert_eq!(pair.right_opt(), Some(&String::from("err")));
+    assert_eq!(pair.left_opt(), None);
+
+    // Extract left when conversion panics (original value remains intact and drops cleanly)
+    let mut pair = Pair::from_left_conv(String::from("panic"), converter.clone());
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        pair.try_extract_left_with(|l| converter.convert_to_right(l))
+    }));
+    assert!(res.is_err());
+    assert_eq!(pair.left_opt(), Some(&String::from("panic")));
+    assert_eq!(pair.right_opt(), None);
+
+    // Extract right when conversion panics (original value remains intact and drops cleanly)
+    let mut pair = Pair::from_right_conv(String::from("panic"), converter.clone());
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        pair.try_extract_right_with(|r| converter.convert_to_left(r))
+    }));
+    assert!(res.is_err());
+    assert_eq!(pair.right_opt(), Some(&String::from("panic")));
+    assert_eq!(pair.left_opt(), None);
+}
+
+#[test]
+fn test_once_cell_get_or_try_init2_reentrant() {
+    let cell = OnceCell::new();
+    let result = cell.get_or_try_init2(|| {
+        assert_eq!(cell.get_or_try_init2(|| Ok::<i32, ()>(1)), Ok(&1));
+        Ok::<i32, ()>(2)
+    });
+    assert_eq!(result, Ok(&1));
+    assert_eq!(cell.get(), Some(&1));
+}
