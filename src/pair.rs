@@ -24,7 +24,7 @@ use ::std::cell::OnceCell;
 use ::std::convert::Infallible;
 use ::std::fmt::Debug;
 use ::std::hash::Hash;
-use ::std::ptr;
+use ::std::mem;
 
 /// Re-exporting from [`itertools`] crate.
 ///
@@ -426,7 +426,7 @@ where
     /// Note: Obtaining a mutable reference will erase the right value.
     pub fn try_left_mut(&mut self) -> Result<&mut L, C::ToLeftError> {
         self.inner
-            .try_left_mut_with(|r| Ok(self.converter.convert_to_left(r)?))
+            .try_left_mut_with(|r| self.converter.convert_to_left(r))
     }
 
     /// Attempts to get a mutable reference to the right value, converting if necessary.
@@ -435,7 +435,7 @@ where
     /// Note: Obtaining a mutable reference will erase the left value.
     pub fn try_right_mut(&mut self) -> Result<&mut R, C::ToRightError> {
         self.inner
-            .try_right_mut_with(|l| Ok(self.converter.convert_to_right(l)?))
+            .try_right_mut_with(|l| self.converter.convert_to_right(l))
     }
 
     /// Attempts to consume the pair and return the left value, converting if necessary.
@@ -444,7 +444,7 @@ where
     pub fn try_into_left(self) -> Result<L, C::ToLeftError> {
         let converter = &self.converter;
         self.inner
-            .try_into_left_with(|r| Ok(converter.convert_to_left(&r)?))
+            .try_into_left_with(|r| converter.convert_to_left(&r))
     }
 
     /// Attempts to consume the pair and return the right value, converting if necessary.
@@ -453,7 +453,7 @@ where
     pub fn try_into_right(self) -> Result<R, C::ToRightError> {
         let converter = &self.converter;
         self.inner
-            .try_into_right_with(|l| Ok(converter.convert_to_right(&l)?))
+            .try_into_right_with(|l| converter.convert_to_right(&l))
     }
 
     /// Attempts to extract the left value, converting if necessary.
@@ -463,7 +463,7 @@ where
     /// Returns Err if conversion fails when needed.
     pub fn try_extract_left(&mut self) -> Result<Option<L>, C::ToRightError> {
         self.inner
-            .try_extract_left_with(|l| Ok(self.converter.convert_to_right(l)?))
+            .try_extract_left_with(|l| self.converter.convert_to_right(l))
     }
 
     /// Attempts to extract the right value, converting if necessary.
@@ -473,7 +473,7 @@ where
     /// Returns Err if conversion fails when needed.
     pub fn try_extract_right(&mut self) -> Result<Option<R>, C::ToLeftError> {
         self.inner
-            .try_extract_right_with(|r| Ok(self.converter.convert_to_left(r)?))
+            .try_extract_right_with(|r| self.converter.convert_to_left(r))
     }
 }
 
@@ -687,12 +687,10 @@ impl<L, R> PairInner<L, R> {
         match self {
             PairInner::GivenLeft { left, right_cell } => {
                 let right = right_cell.take().map(Ok).unwrap_or_else(|| f(left))?;
-                let _ = unsafe { ptr::read(right_cell) };
-                let old_left = unsafe { ptr::read(left) };
-                unsafe {
-                    ptr::write(self, Self::from_right(right));
+                match mem::replace(self, Self::from_right(right)) {
+                    PairInner::GivenLeft { left, .. } => Ok(Some(left)),
+                    PairInner::GivenRight { .. } => unreachable!(),
                 }
-                Ok(Some(old_left))
             }
             PairInner::GivenRight { left_cell, .. } => Ok(left_cell.take()),
         }
@@ -705,12 +703,10 @@ impl<L, R> PairInner<L, R> {
         match self {
             PairInner::GivenRight { right, left_cell } => {
                 let left = left_cell.take().map(Ok).unwrap_or_else(|| f(right))?;
-                let _ = unsafe { ptr::read(left_cell) };
-                let old_right = unsafe { ptr::read(right) };
-                unsafe {
-                    ptr::write(self, Self::from_left(left));
+                match mem::replace(self, Self::from_left(left)) {
+                    PairInner::GivenRight { right, .. } => Ok(Some(right)),
+                    PairInner::GivenLeft { .. } => unreachable!(),
                 }
-                Ok(Some(old_right))
             }
             PairInner::GivenLeft { right_cell, .. } => Ok(right_cell.take()),
         }
@@ -719,20 +715,18 @@ impl<L, R> PairInner<L, R> {
     fn try_into_left_with<F: FnOnce(R) -> Result<L, E>, E>(self, f: F) -> Result<L, E> {
         match self {
             PairInner::GivenLeft { left, .. } => Ok(left),
-            PairInner::GivenRight {
-                right,
-                mut left_cell,
-            } => left_cell.take().map_or_else(|| f(right), Ok),
+            PairInner::GivenRight { right, left_cell } => {
+                left_cell.into_inner().map_or_else(|| f(right), Ok)
+            }
         }
     }
 
     fn try_into_right_with<F: FnOnce(L) -> Result<R, E>, E>(self, f: F) -> Result<R, E> {
         match self {
             PairInner::GivenRight { right, .. } => Ok(right),
-            PairInner::GivenLeft {
-                left,
-                mut right_cell,
-            } => right_cell.take().map_or_else(|| f(left), Ok),
+            PairInner::GivenLeft { left, right_cell } => {
+                right_cell.into_inner().map_or_else(|| f(left), Ok)
+            }
         }
     }
 }
@@ -762,14 +756,8 @@ impl<L: Hash, R: Hash, C> Hash for Pair<L, R, C> {
 impl<L, R, C> From<Pair<L, R, C>> for EitherOrBoth<L, R> {
     fn from(pair: Pair<L, R, C>) -> Self {
         let (left, right) = match pair.inner {
-            PairInner::GivenLeft {
-                left,
-                mut right_cell,
-            } => (Some(left), right_cell.take()),
-            PairInner::GivenRight {
-                mut left_cell,
-                right,
-            } => (left_cell.take(), Some(right)),
+            PairInner::GivenLeft { left, right_cell } => (Some(left), right_cell.into_inner()),
+            PairInner::GivenRight { left_cell, right } => (left_cell.into_inner(), Some(right)),
         };
         match (left, right) {
             (Some(left), Some(right)) => EitherOrBoth::Both(left, right),
@@ -1008,8 +996,8 @@ impl<T> OnceCellExt<T> for OnceCell<T> {
             Some(v) => Ok(v),
             None => {
                 let v = init()?;
-                let _ = self.set(v); // We are sure the `set` will succeed.
-                Ok(unsafe { self.get().unwrap_unchecked() })
+                let _ = self.set(v);
+                Ok(self.get().expect("OnceCell should be initialized"))
             }
         }
     }
