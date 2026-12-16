@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(feature = "nightly", feature(once_cell_try))]
+
 mod pair;
+pub mod sync;
+pub mod unsync;
+
 pub use pair::{
-    boxed_fn_converter, fn_converter, BoxedFnConverter, Converter, EitherOrBoth, FnConverter, Pair,
+    boxed_fn_converter, fn_converter, BoxedFnConverter, Converter, EitherOrBoth, FnConverter,
     StdConverter,
 };
+pub use unsync::Pair;

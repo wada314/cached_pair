@@ -15,15 +15,13 @@
 //! A pair of values where one can be converted to the other.
 //!
 //! This data structure caches the converted value to avoid redundant conversion.
-//! See the document of [`Pair`] for more details.
+//! See the document of [`Pair`](crate::Pair) and [`sync::Pair`](crate::sync::Pair) for more details.
 
 #[cfg(test)]
 mod tests;
 
-use ::std::cell::OnceCell;
 use ::std::convert::Infallible;
 use ::std::fmt::Debug;
-use ::std::hash::Hash;
 use ::std::mem;
 
 /// Re-exporting from [`itertools`] crate.
@@ -41,567 +39,80 @@ pub enum EitherOrBoth<L, R> {
     Right(R),
 }
 
-/// A pair of values where one can be converted to the other.
-///
-/// This data structure stores a pair or either a left or right value.
-/// The left and right values can be converted to each other using the [`Converter`] trait.
-/// By default, the [`StdConverter`], which converts using `From` and `TryFrom` traits is used,
-/// but you can use custom closures by using [`fn_converter()`],
-/// or you can implement [`Converter`] for your own type.
-///
-/// The getter methods like [`left()`](Pair::left) and [`right()`](Pair::right) use this converter when that side's value is not present.
-/// Once a value is accessed, it is cached and will not be converted again.
-/// This caching can happen even in non-mutable methods.
-///
-/// On the other hand, the optional getter methods like [`left_opt()`](Pair::left_opt) and [`right_opt()`](Pair::right_opt)
-/// do not use the converter and always return the original value, thus they can return `None`.
-///
-/// # Mutable accessors
-///
-/// Note that mutable accessors like [`left_mut()`](Pair::left_mut) and [`right_mut()`](Pair::right_mut) will erase the other value.
-/// This is because this pair is designed so that one side of the pair is a cache of the other side,
-/// so once either side is mutated, the other side becomes dirty and should be cleared.
-///
-/// # Example
-///
-/// ```rust
-/// use cached_pair::{Pair, fn_converter};
-/// use std::convert::Infallible;
-/// use std::num::ParseIntError;
-///
-/// // Define a converter between i32 and String using fn_converter
-/// let converter = fn_converter(
-///     |s: &String| s.parse::<i32>(),  // String -> i32 (may fail)
-///     |i: &i32| Ok::<String, Infallible>(i.to_string()),    // i32 -> String (never fails)
-/// );
-///
-/// // Construct a pair from a left value.
-/// let pair: Pair<i32, String, _> = Pair::from_left_conv(42i32, converter);
-///
-/// // Left value is present, but right value is not.
-/// assert_eq!(pair.left_opt(), Some(&42));
-/// assert_eq!(pair.right_opt(), None);
-///
-/// // Get a right value by converting the left value.
-/// assert_eq!(pair.right(), &"42".to_string());
-///
-/// // Once we get the right value, it is cached.
-/// assert_eq!(pair.right_opt(), Some(&"42".to_string()));
-///
-/// // mutable access
-/// let mut pair = pair;
-///
-/// // Get a mutable reference to the left value.
-/// *pair.left_opt_mut().unwrap() = 123;
-///
-/// // ...then the right value is cleared.
-/// assert_eq!(pair.right_opt(), None);
-/// ```
-#[derive(Clone)]
-pub struct Pair<L, R, C = StdConverter> {
-    inner: PairInner<L, R>,
-    converter: C,
+/// Internal abstraction over single-assignment cell storage (`OnceCell` vs `OnceLock`).
+pub(crate) trait CellStorage {
+    type Cell<T>;
+
+    fn new<T>() -> Self::Cell<T>;
+    fn from_value<T>(value: T) -> Self::Cell<T>;
+    fn get<T>(cell: &Self::Cell<T>) -> Option<&T>;
+    fn take<T>(cell: &mut Self::Cell<T>) -> Option<T>;
+    fn into_inner<T>(cell: Self::Cell<T>) -> Option<T>;
+    fn clone_cell<T: Clone>(cell: &Self::Cell<T>) -> Self::Cell<T>;
+    fn get_or_try_init<T, E, F>(cell: &Self::Cell<T>, init: F) -> Result<&T, E>
+    where
+        F: FnOnce() -> Result<T, E>;
 }
 
-impl<L, R, C> Pair<L, R, C> {
-    /// Creates a new pair from a left value.
-    pub fn from_left(left: L) -> Self
-    where
-        C: Default,
-    {
-        Self {
-            inner: PairInner::from_left(left),
-            converter: C::default(),
-        }
-    }
+pub(crate) enum PairInner<L, R, S: CellStorage> {
+    GivenLeft { left: L, right_cell: S::Cell<R> },
+    GivenRight { left_cell: S::Cell<L>, right: R },
+}
 
-    /// Creates a new pair from a right value.
-    pub fn from_right(right: R) -> Self
-    where
-        C: Default,
-    {
-        Self {
-            inner: PairInner::from_right(right),
-            converter: C::default(),
-        }
-    }
-
-    /// Creates a new pair from a left value with a custom converter.
-    pub fn from_left_conv(left: L, converter: C) -> Self {
-        Self {
-            inner: PairInner::from_left(left),
-            converter,
-        }
-    }
-
-    /// Creates a new pair from a right value with a custom converter.
-    pub fn from_right_conv(right: R, converter: C) -> Self {
-        Self {
-            inner: PairInner::from_right(right),
-            converter,
-        }
-    }
-
-    /// Returns a reference to the left value if available.
-    ///
-    /// Returns `None` if the left value is not present.
-    pub fn left_opt(&self) -> Option<&L> {
-        self.inner.left_opt()
-    }
-
-    /// Returns a reference to the right value if available.
-    ///
-    /// Returns `None` if the right value is not present.
-    pub fn right_opt(&self) -> Option<&R> {
-        self.inner.right_opt()
-    }
-
-    /// Returns a mutable reference to the left value if available.
-    ///
-    /// Returns `None` if the left value is not present.
-    /// Note: Obtaining a mutable reference will erase the right value.
-    pub fn left_opt_mut(&mut self) -> Option<&mut L> {
-        self.inner.left_opt_mut()
-    }
-
-    /// Returns a mutable reference to the right value if available.
-    ///
-    /// Returns `None` if the right value is not present.
-    /// Note: Obtaining a mutable reference will erase the left value.
-    pub fn right_opt_mut(&mut self) -> Option<&mut R> {
-        self.inner.right_opt_mut()
-    }
-
-    /// Returns a left value if it is available.
-    /// If the left value is not available, converts the right value using the given closure.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn left_with<F: FnOnce(&R) -> L>(&self, f: F) -> &L {
-        self.try_left_with(|r| Ok::<L, Infallible>(f(r))).into_ok2()
-    }
-
-    /// Returns a right value if it is available.
-    /// If the right value is not available, converts the left value using the given closure.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn right_with<F: FnOnce(&L) -> R>(&self, f: F) -> &R {
-        self.try_right_with(|l| Ok::<R, Infallible>(f(l)))
-            .into_ok2()
-    }
-
-    /// Returns a left value if it is available.
-    /// If the left value is not available, attempts to convert the right value using the given closure.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_left_with<F: FnOnce(&R) -> Result<L, E>, E>(&self, f: F) -> Result<&L, E> {
-        self.inner.try_left_with(f)
-    }
-
-    /// Returns a right value if it is available.
-    /// If the right value is not available, attempts to convert the left value using the given closure.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_right_with<F: FnOnce(&L) -> Result<R, E>, E>(&self, f: F) -> Result<&R, E> {
-        self.inner.try_right_with(f)
-    }
-
-    /// Returns a mutable reference to the left value if it is available.
-    /// Note: Obtaining a mutable reference will erase the right value.
-    /// If the left value is not available, converts the right value using the given closure.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn left_mut_with<F: FnOnce(&R) -> L>(&mut self, f: F) -> &mut L {
-        self.try_left_mut_with(|r| Ok::<L, Infallible>(f(r)))
-            .into_ok2()
-    }
-
-    /// Returns a mutable reference to the right value if it is available.
-    /// Note: Obtaining a mutable reference will erase the left value.
-    /// If the right value is not available, converts the left value using the given closure.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn right_mut_with<F: FnOnce(&L) -> R>(&mut self, f: F) -> &mut R {
-        self.try_right_mut_with(|l| Ok::<R, Infallible>(f(l)))
-            .into_ok2()
-    }
-
-    /// Returns a mutable reference to the left value if it is available.
-    /// Note: Obtaining a mutable reference will erase the right value.
-    /// If the left value is not available, attempts to convert the right value using the given closure.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_left_mut_with<F: FnOnce(&R) -> Result<L, E>, E>(
-        &mut self,
-        f: F,
-    ) -> Result<&mut L, E> {
-        self.inner.try_left_mut_with(f)
-    }
-
-    /// Returns a mutable reference to the right value if it is available.
-    /// Note: Obtaining a mutable reference will erase the left value.
-    /// If the right value is not available, attempts to convert the left value using the given closure.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_right_mut_with<F: FnOnce(&L) -> Result<R, E>, E>(
-        &mut self,
-        f: F,
-    ) -> Result<&mut R, E> {
-        self.inner.try_right_mut_with(f)
-    }
-
-    /// Consumes the pair and returns the left value.
-    /// If the left value is not available, converts the right value using the given closure.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn into_left_with<F: FnOnce(R) -> L>(self, f: F) -> L {
-        self.try_into_left_with(|r| Ok::<L, Infallible>(f(r)))
-            .into_ok2()
-    }
-
-    /// Consumes the pair and returns the right value.
-    /// If the right value is not available, converts the left value using the given closure.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn into_right_with<F: FnOnce(L) -> R>(self, f: F) -> R {
-        self.try_into_right_with(|l| Ok::<R, Infallible>(f(l)))
-            .into_ok2()
-    }
-
-    /// Consumes the pair and attempts to return the left value.
-    /// If the left value is not available, attempts to convert the right value using the given closure.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_into_left_with<F: FnOnce(R) -> Result<L, E>, E>(self, f: F) -> Result<L, E> {
-        self.inner.try_into_left_with(f)
-    }
-
-    /// Consumes the pair and attempts to return the right value.
-    /// If the right value is not available, attempts to convert the left value using the given closure.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_into_right_with<F: FnOnce(L) -> Result<R, E>, E>(self, f: F) -> Result<R, E> {
-        self.inner.try_into_right_with(f)
-    }
-
-    /// Returns a reference to the pair as [`EitherOrBoth`] enum.
-    ///
-    /// Provides a view of the pair's current state using the [`EitherOrBoth`] type.
-    /// If you specify the `itertools` feature, it uses the [`itertools::EitherOrBoth`] type.
-    /// Otherwise, it uses the [`EitherOrBoth`] enum defined in this crate.
-    ///
-    /// [`itertools::EitherOrBoth`]: https://docs.rs/itertools/latest/itertools/enum.EitherOrBoth.html
-    pub fn as_ref(&self) -> EitherOrBoth<&L, &R> {
-        match &self.inner {
-            PairInner::GivenLeft { left, right_cell } => match right_cell.get() {
-                Some(right) => EitherOrBoth::Both(left, right),
-                None => EitherOrBoth::Left(left),
+impl<L: Clone, R: Clone, S: CellStorage> Clone for PairInner<L, R, S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::GivenLeft { left, right_cell } => Self::GivenLeft {
+                left: left.clone(),
+                right_cell: S::clone_cell(right_cell),
             },
-            PairInner::GivenRight { right, left_cell } => match left_cell.get() {
-                Some(left) => EitherOrBoth::Both(left, right),
-                None => EitherOrBoth::Right(right),
+            Self::GivenRight { left_cell, right } => Self::GivenRight {
+                left_cell: S::clone_cell(left_cell),
+                right: right.clone(),
             },
         }
     }
-
-    /// Clears the left value if it exists and returns it.
-    /// If the left value is the only value in the pair, converts it to a right value using the given closure before clearing.
-    /// Returns None if the left value doesn't exist.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn extract_left_with<F: FnOnce(&L) -> R>(&mut self, f: F) -> Option<L> {
-        self.try_extract_left_with(|l| Ok::<R, Infallible>(f(l)))
-            .into_ok2()
-    }
-
-    /// Clears the right value if it exists and returns it.
-    /// If the right value is the only value in the pair, converts it to a left value using the given closure before clearing.
-    /// Returns None if the right value doesn't exist.
-    /// The closure must not fail.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn extract_right_with<F: FnOnce(&R) -> L>(&mut self, f: F) -> Option<R> {
-        self.try_extract_right_with(|r| Ok::<L, Infallible>(f(r)))
-            .into_ok2()
-    }
-
-    /// Clears the left value if it exists and returns it.
-    /// If the left value is the only value in the pair, attempts to convert it to a right value using the given closure before clearing.
-    /// Returns None if the left value doesn't exist.
-    /// Returns Err if conversion fails when needed.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_extract_left_with<F: FnOnce(&L) -> Result<R, E>, E>(
-        &mut self,
-        f: F,
-    ) -> Result<Option<L>, E> {
-        self.inner.try_extract_left_with(f)
-    }
-
-    /// Clears the right value if it exists and returns it.
-    /// If the right value is the only value in the pair, attempts to convert it to a left value using the given closure before clearing.
-    /// Returns None if the right value doesn't exist.
-    /// Returns Err if conversion fails when needed.
-    ///
-    /// # Safety
-    /// The conversion function must be consistent with the converter's behavior.
-    /// Inconsistent conversions may lead to invalid state.
-    pub unsafe fn try_extract_right_with<F: FnOnce(&R) -> Result<L, E>, E>(
-        &mut self,
-        f: F,
-    ) -> Result<Option<R>, E> {
-        self.inner.try_extract_right_with(f)
-    }
-
-    /// Returns a reference to the converter used by this pair.
-    pub fn converter(&self) -> &C {
-        &self.converter
-    }
-
-    /// Returns a mutable reference to the converter used by this pair.
-    pub fn converter_mut(&mut self) -> &mut C {
-        &mut self.converter
-    }
 }
 
-impl<L, R, C> Pair<L, R, C>
-where
-    C: Converter<L, R>,
-{
-    /// Attempts to get a reference to the left value, converting if necessary.
-    ///
-    /// If the left value is not available, attempts to convert the right value using the converter.
-    pub fn try_left(&self) -> Result<&L, C::ToLeftError> {
-        self.inner
-            .try_left_with(|r| self.converter.convert_to_left(r))
-    }
-
-    /// Attempts to get a reference to the right value, converting if necessary.
-    ///
-    /// If the right value is not available, attempts to convert the left value using the converter.
-    pub fn try_right(&self) -> Result<&R, C::ToRightError> {
-        self.inner
-            .try_right_with(|l| self.converter.convert_to_right(l))
-    }
-
-    /// Attempts to get a mutable reference to the left value, converting if necessary.
-    ///
-    /// If the left value is not available, attempts to convert the right value using the converter.
-    /// Note: Obtaining a mutable reference will erase the right value.
-    pub fn try_left_mut(&mut self) -> Result<&mut L, C::ToLeftError> {
-        self.inner
-            .try_left_mut_with(|r| self.converter.convert_to_left(r))
-    }
-
-    /// Attempts to get a mutable reference to the right value, converting if necessary.
-    ///
-    /// If the right value is not available, attempts to convert the left value using the converter.
-    /// Note: Obtaining a mutable reference will erase the left value.
-    pub fn try_right_mut(&mut self) -> Result<&mut R, C::ToRightError> {
-        self.inner
-            .try_right_mut_with(|l| self.converter.convert_to_right(l))
-    }
-
-    /// Attempts to consume the pair and return the left value, converting if necessary.
-    ///
-    /// If the left value is not available, attempts to convert the right value using the converter.
-    pub fn try_into_left(self) -> Result<L, C::ToLeftError> {
-        let converter = &self.converter;
-        self.inner
-            .try_into_left_with(|r| converter.convert_to_left(&r))
-    }
-
-    /// Attempts to consume the pair and return the right value, converting if necessary.
-    ///
-    /// If the right value is not available, attempts to convert the left value using the converter.
-    pub fn try_into_right(self) -> Result<R, C::ToRightError> {
-        let converter = &self.converter;
-        self.inner
-            .try_into_right_with(|l| converter.convert_to_right(&l))
-    }
-
-    /// Attempts to extract the left value, converting if necessary.
-    ///
-    /// If the left value is the only value in the pair, attempts to convert it to a right value before clearing.
-    /// Returns None if the left value doesn't exist.
-    /// Returns Err if conversion fails when needed.
-    pub fn try_extract_left(&mut self) -> Result<Option<L>, C::ToRightError> {
-        self.inner
-            .try_extract_left_with(|l| self.converter.convert_to_right(l))
-    }
-
-    /// Attempts to extract the right value, converting if necessary.
-    ///
-    /// If the right value is the only value in the pair, attempts to convert it to a left value before clearing.
-    /// Returns None if the right value doesn't exist.
-    /// Returns Err if conversion fails when needed.
-    pub fn try_extract_right(&mut self) -> Result<Option<R>, C::ToLeftError> {
-        self.inner
-            .try_extract_right_with(|r| self.converter.convert_to_left(r))
-    }
-}
-
-impl<L, R, C> Pair<L, R, C>
-where
-    C: Converter<L, R, ToLeftError = Infallible>,
-{
-    /// Returns a reference to the left value, converting from right if necessary.
-    ///
-    /// If the left value is not available, converts the right value using the converter.
-    /// This method is only available when the conversion is infallible.
-    pub fn left(&self) -> &L {
-        self.try_left().into_ok2()
-    }
-
-    /// Returns a mutable reference to the left value, converting from right if necessary.
-    ///
-    /// If the left value is not available, converts the right value using the converter.
-    /// This method is only available when the conversion is infallible.
-    /// Note: Obtaining a mutable reference will erase the right value.
-    pub fn left_mut(&mut self) -> &mut L {
-        self.try_left_mut().into_ok2()
-    }
-
-    /// Consumes the pair and returns the left value, converting from right if necessary.
-    ///
-    /// If the left value is not available, converts the right value using the converter.
-    /// This method is only available when the conversion is infallible.
-    pub fn into_left(self) -> L {
-        self.try_into_left().into_ok2()
-    }
-
-    /// Extracts and returns the right value if it exists.
-    ///
-    /// If the right value is the only value in the pair, attempts to convert it to a left value before clearing.
-    /// Returns None if the right value doesn't exist.
-    /// This method is only available when the conversion is infallible.
-    pub fn extract_right(&mut self) -> Option<R> {
-        self.try_extract_right().into_ok2()
-    }
-}
-
-impl<L, R, C> Pair<L, R, C>
-where
-    C: Converter<L, R, ToRightError = Infallible>,
-{
-    /// Returns a reference to the right value, converting from left if necessary.
-    ///
-    /// If the right value is not available, converts the left value using the converter.
-    /// This method is only available when the conversion is infallible.
-    pub fn right(&self) -> &R {
-        self.try_right().into_ok2()
-    }
-
-    /// Returns a mutable reference to the right value, converting from left if necessary.
-    ///
-    /// If the right value is not available, converts the left value using the converter.
-    /// This method is only available when the conversion is infallible.
-    /// Note: Obtaining a mutable reference will erase the left value.
-    pub fn right_mut(&mut self) -> &mut R {
-        self.try_right_mut().into_ok2()
-    }
-
-    /// Consumes the pair and returns the right value, converting from left if necessary.
-    ///
-    /// If the right value is not available, converts the left value using the converter.
-    /// This method is only available when the conversion is infallible.
-    pub fn into_right(self) -> R {
-        self.try_into_right().into_ok2()
-    }
-
-    /// Extracts and returns the left value if it exists.
-    ///
-    /// If the left value is the only value in the pair, attempts to convert it to a right value before clearing.
-    /// Returns None if the left value doesn't exist.
-    /// This method is only available when the conversion is infallible.
-    pub fn extract_left(&mut self) -> Option<L> {
-        self.try_extract_left().into_ok2()
-    }
-}
-
-#[derive(Clone)]
-enum PairInner<L, R> {
-    #[doc(hidden)]
-    GivenLeft { left: L, right_cell: OnceCell<R> },
-    #[doc(hidden)]
-    GivenRight { left_cell: OnceCell<L>, right: R },
-}
-
-impl<L, R> PairInner<L, R> {
-    fn from_left(left: L) -> Self {
+impl<L, R, S: CellStorage> PairInner<L, R, S> {
+    pub(crate) fn from_left(left: L) -> Self {
         Self::GivenLeft {
             left,
-            right_cell: OnceCell::new(),
+            right_cell: S::new(),
         }
     }
 
-    fn from_right(right: R) -> Self {
+    pub(crate) fn from_right(right: R) -> Self {
         Self::GivenRight {
-            left_cell: OnceCell::new(),
+            left_cell: S::new(),
             right,
         }
     }
 
-    fn left_opt(&self) -> Option<&L> {
+    pub(crate) fn left_opt(&self) -> Option<&L> {
         match self {
-            PairInner::GivenLeft { left, .. } => Some(left),
-            PairInner::GivenRight { left_cell, .. } => left_cell.get(),
+            Self::GivenLeft { left, .. } => Some(left),
+            Self::GivenRight { left_cell, .. } => S::get(left_cell),
         }
     }
 
-    fn right_opt(&self) -> Option<&R> {
+    pub(crate) fn right_opt(&self) -> Option<&R> {
         match self {
-            PairInner::GivenLeft { right_cell, .. } => right_cell.get(),
-            PairInner::GivenRight { right, .. } => Some(right),
+            Self::GivenLeft { right_cell, .. } => S::get(right_cell),
+            Self::GivenRight { right, .. } => Some(right),
         }
     }
 
-    fn left_opt_mut(&mut self) -> Option<&mut L> {
+    pub(crate) fn left_opt_mut(&mut self) -> Option<&mut L> {
         match self {
-            PairInner::GivenLeft { left, right_cell } => {
-                let _ = right_cell.take();
+            Self::GivenLeft { left, right_cell } => {
+                let _ = S::take(right_cell);
                 Some(left)
             }
-            PairInner::GivenRight { left_cell, .. } => {
-                let left = left_cell.take()?;
+            Self::GivenRight { left_cell, .. } => {
+                let left = S::take(left_cell)?;
                 *self = Self::from_left(left);
-                if let PairInner::GivenLeft { left, .. } = self {
+                if let Self::GivenLeft { left, .. } = self {
                     Some(left)
                 } else {
                     unreachable!()
@@ -610,49 +121,52 @@ impl<L, R> PairInner<L, R> {
         }
     }
 
-    fn right_opt_mut(&mut self) -> Option<&mut R> {
+    pub(crate) fn right_opt_mut(&mut self) -> Option<&mut R> {
         match self {
-            PairInner::GivenLeft { right_cell, .. } => {
-                let right = right_cell.take()?;
+            Self::GivenLeft { right_cell, .. } => {
+                let right = S::take(right_cell)?;
                 *self = Self::from_right(right);
-                if let PairInner::GivenRight { right, .. } = self {
+                if let Self::GivenRight { right, .. } = self {
                     Some(right)
                 } else {
                     unreachable!()
                 }
             }
-            PairInner::GivenRight { right, left_cell } => {
-                let _ = left_cell.take();
+            Self::GivenRight { right, left_cell } => {
+                let _ = S::take(left_cell);
                 Some(right)
             }
         }
     }
 
-    fn try_left_with<F: FnOnce(&R) -> Result<L, E>, E>(&self, f: F) -> Result<&L, E> {
+    pub(crate) fn try_left_with<F: FnOnce(&R) -> Result<L, E>, E>(&self, f: F) -> Result<&L, E> {
         match self {
-            PairInner::GivenLeft { left, .. } => Ok(left),
-            PairInner::GivenRight { left_cell, right } => left_cell.get_or_try_init2(|| f(right)),
+            Self::GivenLeft { left, .. } => Ok(left),
+            Self::GivenRight { left_cell, right } => S::get_or_try_init(left_cell, || f(right)),
         }
     }
 
-    fn try_right_with<F: FnOnce(&L) -> Result<R, E>, E>(&self, f: F) -> Result<&R, E> {
+    pub(crate) fn try_right_with<F: FnOnce(&L) -> Result<R, E>, E>(&self, f: F) -> Result<&R, E> {
         match self {
-            PairInner::GivenLeft { left, right_cell } => right_cell.get_or_try_init2(|| f(left)),
-            PairInner::GivenRight { right, .. } => Ok(right),
+            Self::GivenLeft { left, right_cell } => S::get_or_try_init(right_cell, || f(left)),
+            Self::GivenRight { right, .. } => Ok(right),
         }
     }
 
-    fn try_left_mut_with<F: FnOnce(&R) -> Result<L, E>, E>(&mut self, f: F) -> Result<&mut L, E> {
+    pub(crate) fn try_left_mut_with<F: FnOnce(&R) -> Result<L, E>, E>(
+        &mut self,
+        f: F,
+    ) -> Result<&mut L, E> {
         match self {
-            PairInner::GivenLeft { left, right_cell } => {
-                let _ = right_cell.take();
+            Self::GivenLeft { left, right_cell } => {
+                let _ = S::take(right_cell);
                 Ok(left)
             }
-            PairInner::GivenRight { left_cell, right } => {
-                let left = left_cell.take().map(Ok).unwrap_or_else(|| f(right))?;
+            Self::GivenRight { left_cell, right } => {
+                let left = S::take(left_cell).map(Ok).unwrap_or_else(|| f(right))?;
                 *self = Self::from_left(left);
 
-                if let PairInner::GivenLeft { left, .. } = self {
+                if let Self::GivenLeft { left, .. } = self {
                     Ok(left)
                 } else {
                     unreachable!()
@@ -661,103 +175,103 @@ impl<L, R> PairInner<L, R> {
         }
     }
 
-    fn try_right_mut_with<F: FnOnce(&L) -> Result<R, E>, E>(&mut self, f: F) -> Result<&mut R, E> {
+    pub(crate) fn try_right_mut_with<F: FnOnce(&L) -> Result<R, E>, E>(
+        &mut self,
+        f: F,
+    ) -> Result<&mut R, E> {
         match self {
-            PairInner::GivenLeft { left, right_cell } => {
-                let right = right_cell.take().map(Ok).unwrap_or_else(|| f(left))?;
+            Self::GivenLeft { left, right_cell } => {
+                let right = S::take(right_cell).map(Ok).unwrap_or_else(|| f(left))?;
                 *self = Self::from_right(right);
 
-                if let PairInner::GivenRight { right, .. } = self {
+                if let Self::GivenRight { right, .. } = self {
                     Ok(right)
                 } else {
                     unreachable!()
                 }
             }
-            PairInner::GivenRight { right, left_cell } => {
-                let _ = left_cell.take();
+            Self::GivenRight { right, left_cell } => {
+                let _ = S::take(left_cell);
                 Ok(right)
             }
         }
     }
 
-    fn try_extract_left_with<F: FnOnce(&L) -> Result<R, E>, E>(
+    pub(crate) fn try_extract_left_with<F: FnOnce(&L) -> Result<R, E>, E>(
         &mut self,
         f: F,
     ) -> Result<Option<L>, E> {
         match self {
-            PairInner::GivenLeft { left, right_cell } => {
-                let right = right_cell.take().map(Ok).unwrap_or_else(|| f(left))?;
-                match mem::replace(self, Self::from_right(right)) {
-                    PairInner::GivenLeft { left, .. } => Ok(Some(left)),
-                    PairInner::GivenRight { .. } => unreachable!(),
+            Self::GivenLeft { left, right_cell } => {
+                let right = match S::take(right_cell) {
+                    Some(right) => right,
+                    None => f(left)?,
+                };
+                let old = mem::replace(self, Self::from_right(right));
+                match old {
+                    Self::GivenLeft { left, .. } => Ok(Some(left)),
+                    Self::GivenRight { .. } => unreachable!(),
                 }
             }
-            PairInner::GivenRight { left_cell, .. } => Ok(left_cell.take()),
+            Self::GivenRight { left_cell, .. } => Ok(S::take(left_cell)),
         }
     }
 
-    fn try_extract_right_with<F: FnOnce(&R) -> Result<L, E>, E>(
+    pub(crate) fn try_extract_right_with<F: FnOnce(&R) -> Result<L, E>, E>(
         &mut self,
         f: F,
     ) -> Result<Option<R>, E> {
         match self {
-            PairInner::GivenRight { right, left_cell } => {
-                let left = left_cell.take().map(Ok).unwrap_or_else(|| f(right))?;
-                match mem::replace(self, Self::from_left(left)) {
-                    PairInner::GivenRight { right, .. } => Ok(Some(right)),
-                    PairInner::GivenLeft { .. } => unreachable!(),
+            Self::GivenRight { right, left_cell } => {
+                let left = match S::take(left_cell) {
+                    Some(left) => left,
+                    None => f(right)?,
+                };
+                let old = mem::replace(self, Self::from_left(left));
+                match old {
+                    Self::GivenRight { right, .. } => Ok(Some(right)),
+                    Self::GivenLeft { .. } => unreachable!(),
                 }
             }
-            PairInner::GivenLeft { right_cell, .. } => Ok(right_cell.take()),
+            Self::GivenLeft { right_cell, .. } => Ok(S::take(right_cell)),
         }
     }
 
-    fn try_into_left_with<F: FnOnce(R) -> Result<L, E>, E>(self, f: F) -> Result<L, E> {
+    pub(crate) fn try_into_left_with<F: FnOnce(R) -> Result<L, E>, E>(self, f: F) -> Result<L, E> {
         match self {
-            PairInner::GivenLeft { left, .. } => Ok(left),
-            PairInner::GivenRight { right, left_cell } => {
-                left_cell.into_inner().map_or_else(|| f(right), Ok)
+            Self::GivenLeft { left, .. } => Ok(left),
+            Self::GivenRight { right, left_cell } => {
+                S::into_inner(left_cell).map_or_else(|| f(right), Ok)
             }
         }
     }
 
-    fn try_into_right_with<F: FnOnce(L) -> Result<R, E>, E>(self, f: F) -> Result<R, E> {
+    pub(crate) fn try_into_right_with<F: FnOnce(L) -> Result<R, E>, E>(self, f: F) -> Result<R, E> {
         match self {
-            PairInner::GivenRight { right, .. } => Ok(right),
-            PairInner::GivenLeft { left, right_cell } => {
-                right_cell.into_inner().map_or_else(|| f(left), Ok)
+            Self::GivenRight { right, .. } => Ok(right),
+            Self::GivenLeft { left, right_cell } => {
+                S::into_inner(right_cell).map_or_else(|| f(left), Ok)
             }
         }
     }
-}
 
-impl<L: Debug, R: Debug, C> Debug for Pair<L, R, C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Pair")
-            .field(&self.left_opt())
-            .field(&self.right_opt())
-            .finish()
+    pub(crate) fn as_ref(&self) -> EitherOrBoth<&L, &R> {
+        match self {
+            Self::GivenLeft { left, right_cell } => match S::get(right_cell) {
+                Some(right) => EitherOrBoth::Both(left, right),
+                None => EitherOrBoth::Left(left),
+            },
+            Self::GivenRight { left_cell, right } => match S::get(left_cell) {
+                Some(left) => EitherOrBoth::Both(left, right),
+                None => EitherOrBoth::Right(right),
+            },
+        }
     }
-}
 
-impl<L: PartialEq, R: PartialEq, C> PartialEq for Pair<L, R, C> {
-    fn eq(&self, other: &Self) -> bool {
-        (self.left_opt(), self.right_opt()) == (other.left_opt(), other.right_opt())
-    }
-}
-
-impl<L: Hash, R: Hash, C> Hash for Pair<L, R, C> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.left_opt().hash(state);
-        self.right_opt().hash(state);
-    }
-}
-
-impl<L, R, C> From<Pair<L, R, C>> for EitherOrBoth<L, R> {
-    fn from(pair: Pair<L, R, C>) -> Self {
-        let (left, right) = match pair.inner {
-            PairInner::GivenLeft { left, right_cell } => (Some(left), right_cell.into_inner()),
-            PairInner::GivenRight { left_cell, right } => (left_cell.into_inner(), Some(right)),
+    pub(crate) fn into_either_or_both(self) -> EitherOrBoth<L, R> {
+        let (left, right) = match self {
+            Self::GivenLeft { left, right_cell } => (Some(left), S::into_inner(right_cell)),
+            Self::GivenRight { left_cell, right } => (S::into_inner(left_cell), Some(right)),
         };
         match (left, right) {
             (Some(left), Some(right)) => EitherOrBoth::Both(left, right),
@@ -766,11 +280,537 @@ impl<L, R, C> From<Pair<L, R, C>> for EitherOrBoth<L, R> {
             (None, None) => unreachable!(),
         }
     }
+
+    pub(crate) fn convert_storage<S2: CellStorage>(self) -> PairInner<L, R, S2> {
+        match self {
+            Self::GivenLeft { left, right_cell } => PairInner::GivenLeft {
+                left,
+                right_cell: match S::into_inner(right_cell) {
+                    Some(right) => S2::from_value(right),
+                    None => S2::new(),
+                },
+            },
+            Self::GivenRight { left_cell, right } => PairInner::GivenRight {
+                left_cell: match S::into_inner(left_cell) {
+                    Some(left) => S2::from_value(left),
+                    None => S2::new(),
+                },
+                right,
+            },
+        }
+    }
 }
+
+macro_rules! impl_pair_methods {
+    ($Pair:ident, $Storage:ty) => {
+        impl<L, R, C> $Pair<L, R, C> {
+            /// Creates a new pair from a left value.
+            pub fn from_left(left: L) -> Self
+            where
+                C: Default,
+            {
+                Self {
+                    inner: $crate::pair::PairInner::<L, R, $Storage>::from_left(left),
+                    converter: C::default(),
+                }
+            }
+
+            /// Creates a new pair from a right value.
+            pub fn from_right(right: R) -> Self
+            where
+                C: Default,
+            {
+                Self {
+                    inner: $crate::pair::PairInner::<L, R, $Storage>::from_right(right),
+                    converter: C::default(),
+                }
+            }
+
+            /// Creates a new pair from a left value with a custom converter.
+            pub fn from_left_conv(left: L, converter: C) -> Self {
+                Self {
+                    inner: $crate::pair::PairInner::<L, R, $Storage>::from_left(left),
+                    converter,
+                }
+            }
+
+            /// Creates a new pair from a right value with a custom converter.
+            pub fn from_right_conv(right: R, converter: C) -> Self {
+                Self {
+                    inner: $crate::pair::PairInner::<L, R, $Storage>::from_right(right),
+                    converter,
+                }
+            }
+
+            /// Returns a reference to the left value if available.
+            ///
+            /// Returns `None` if the left value is not present.
+            pub fn left_opt(&self) -> Option<&L> {
+                self.inner.left_opt()
+            }
+
+            /// Returns a reference to the right value if available.
+            ///
+            /// Returns `None` if the right value is not present.
+            pub fn right_opt(&self) -> Option<&R> {
+                self.inner.right_opt()
+            }
+
+            /// Returns a mutable reference to the left value if available.
+            ///
+            /// Returns `None` if the left value is not present.
+            /// Note: Obtaining a mutable reference will erase the right value.
+            pub fn left_opt_mut(&mut self) -> Option<&mut L> {
+                self.inner.left_opt_mut()
+            }
+
+            /// Returns a mutable reference to the right value if available.
+            ///
+            /// Returns `None` if the right value is not present.
+            /// Note: Obtaining a mutable reference will erase the left value.
+            pub fn right_opt_mut(&mut self) -> Option<&mut R> {
+                self.inner.right_opt_mut()
+            }
+
+            /// Returns a left value if it is available.
+            /// If the left value is not available, converts the right value using the given closure.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn left_with<F: FnOnce(&R) -> L>(&self, f: F) -> &L {
+                use $crate::pair::ResultExt as _;
+                self.try_left_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                    .into_ok2()
+            }
+
+            /// Returns a right value if it is available.
+            /// If the right value is not available, converts the left value using the given closure.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn right_with<F: FnOnce(&L) -> R>(&self, f: F) -> &R {
+                use $crate::pair::ResultExt as _;
+                self.try_right_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                    .into_ok2()
+            }
+
+            /// Returns a left value if it is available.
+            /// If the left value is not available, attempts to convert the right value using the given closure.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_left_with<F: FnOnce(&R) -> Result<L, E>, E>(
+                &self,
+                f: F,
+            ) -> Result<&L, E> {
+                self.inner.try_left_with(f)
+            }
+
+            /// Returns a right value if it is available.
+            /// If the right value is not available, attempts to convert the left value using the given closure.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_right_with<F: FnOnce(&L) -> Result<R, E>, E>(
+                &self,
+                f: F,
+            ) -> Result<&R, E> {
+                self.inner.try_right_with(f)
+            }
+
+            /// Returns a mutable reference to the left value if it is available.
+            /// Note: Obtaining a mutable reference will erase the right value.
+            /// If the left value is not available, converts the right value using the given closure.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn left_mut_with<F: FnOnce(&R) -> L>(&mut self, f: F) -> &mut L {
+                use $crate::pair::ResultExt as _;
+                self.try_left_mut_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                    .into_ok2()
+            }
+
+            /// Returns a mutable reference to the right value if it is available.
+            /// Note: Obtaining a mutable reference will erase the left value.
+            /// If the right value is not available, converts the left value using the given closure.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn right_mut_with<F: FnOnce(&L) -> R>(&mut self, f: F) -> &mut R {
+                use $crate::pair::ResultExt as _;
+                self.try_right_mut_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                    .into_ok2()
+            }
+
+            /// Returns a mutable reference to the left value if it is available.
+            /// Note: Obtaining a mutable reference will erase the right value.
+            /// If the left value is not available, attempts to convert the right value using the given closure.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_left_mut_with<F: FnOnce(&R) -> Result<L, E>, E>(
+                &mut self,
+                f: F,
+            ) -> Result<&mut L, E> {
+                self.inner.try_left_mut_with(f)
+            }
+
+            /// Returns a mutable reference to the right value if it is available.
+            /// Note: Obtaining a mutable reference will erase the left value.
+            /// If the right value is not available, attempts to convert the left value using the given closure.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_right_mut_with<F: FnOnce(&L) -> Result<R, E>, E>(
+                &mut self,
+                f: F,
+            ) -> Result<&mut R, E> {
+                self.inner.try_right_mut_with(f)
+            }
+
+            /// Consumes the pair and returns the left value.
+            /// If the left value is not available, converts the right value using the given closure.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn into_left_with<F: FnOnce(R) -> L>(self, f: F) -> L {
+                use $crate::pair::ResultExt as _;
+                self.try_into_left_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                    .into_ok2()
+            }
+
+            /// Consumes the pair and returns the right value.
+            /// If the right value is not available, converts the left value using the given closure.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn into_right_with<F: FnOnce(L) -> R>(self, f: F) -> R {
+                use $crate::pair::ResultExt as _;
+                self.try_into_right_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                    .into_ok2()
+            }
+
+            /// Consumes the pair and attempts to return the left value.
+            /// If the left value is not available, attempts to convert the right value using the given closure.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_into_left_with<F: FnOnce(R) -> Result<L, E>, E>(
+                self,
+                f: F,
+            ) -> Result<L, E> {
+                self.inner.try_into_left_with(f)
+            }
+
+            /// Consumes the pair and attempts to return the right value.
+            /// If the right value is not available, attempts to convert the left value using the given closure.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_into_right_with<F: FnOnce(L) -> Result<R, E>, E>(
+                self,
+                f: F,
+            ) -> Result<R, E> {
+                self.inner.try_into_right_with(f)
+            }
+
+            /// Returns a reference to the pair as [`EitherOrBoth`](crate::EitherOrBoth) enum.
+            ///
+            /// Provides a view of the pair's current state using the [`EitherOrBoth`](crate::EitherOrBoth) type.
+            /// If you specify the `itertools` feature, it uses the [`itertools::EitherOrBoth`] type.
+            /// Otherwise, it uses the [`EitherOrBoth`](crate::EitherOrBoth) enum defined in this crate.
+            ///
+            /// [`itertools::EitherOrBoth`]: https://docs.rs/itertools/latest/itertools/enum.EitherOrBoth.html
+            pub fn as_ref(&self) -> $crate::EitherOrBoth<&L, &R> {
+                self.inner.as_ref()
+            }
+
+            /// Clears the left value if it exists and returns it.
+            /// If the left value is the only value in the pair, converts it to a right value using the given closure before clearing.
+            /// Returns None if the left value doesn't exist.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn extract_left_with<F: FnOnce(&L) -> R>(&mut self, f: F) -> Option<L> {
+                use $crate::pair::ResultExt as _;
+                self.try_extract_left_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                    .into_ok2()
+            }
+
+            /// Clears the right value if it exists and returns it.
+            /// If the right value is the only value in the pair, converts it to a left value using the given closure before clearing.
+            /// Returns None if the right value doesn't exist.
+            /// The closure must not fail.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn extract_right_with<F: FnOnce(&R) -> L>(&mut self, f: F) -> Option<R> {
+                use $crate::pair::ResultExt as _;
+                self.try_extract_right_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                    .into_ok2()
+            }
+
+            /// Clears the left value if it exists and returns it.
+            /// If the left value is the only value in the pair, attempts to convert it to a right value using the given closure before clearing.
+            /// Returns None if the left value doesn't exist.
+            /// Returns Err if conversion fails when needed.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_extract_left_with<F: FnOnce(&L) -> Result<R, E>, E>(
+                &mut self,
+                f: F,
+            ) -> Result<Option<L>, E> {
+                self.inner.try_extract_left_with(f)
+            }
+
+            /// Clears the right value if it exists and returns it.
+            /// If the right value is the only value in the pair, attempts to convert it to a left value using the given closure before clearing.
+            /// Returns None if the right value doesn't exist.
+            /// Returns Err if conversion fails when needed.
+            ///
+            /// # Safety
+            /// The conversion function must be consistent with the converter's behavior.
+            /// Inconsistent conversions may lead to invalid state.
+            pub unsafe fn try_extract_right_with<F: FnOnce(&R) -> Result<L, E>, E>(
+                &mut self,
+                f: F,
+            ) -> Result<Option<R>, E> {
+                self.inner.try_extract_right_with(f)
+            }
+
+            /// Returns a reference to the converter used by this pair.
+            pub fn converter(&self) -> &C {
+                &self.converter
+            }
+
+            /// Returns a mutable reference to the converter used by this pair.
+            pub fn converter_mut(&mut self) -> &mut C {
+                &mut self.converter
+            }
+        }
+
+        impl<L, R, C> $Pair<L, R, C>
+        where
+            C: $crate::Converter<L, R>,
+        {
+            /// Attempts to get a reference to the left value, converting if necessary.
+            ///
+            /// If the left value is not available, attempts to convert the right value using the converter.
+            pub fn try_left(&self) -> Result<&L, C::ToLeftError> {
+                self.inner
+                    .try_left_with(|r| self.converter.convert_to_left(r))
+            }
+
+            /// Attempts to get a reference to the right value, converting if necessary.
+            ///
+            /// If the right value is not available, attempts to convert the left value using the converter.
+            pub fn try_right(&self) -> Result<&R, C::ToRightError> {
+                self.inner
+                    .try_right_with(|l| self.converter.convert_to_right(l))
+            }
+
+            /// Attempts to get a mutable reference to the left value, converting if necessary.
+            ///
+            /// If the left value is not available, attempts to convert the right value using the converter.
+            /// Note: Obtaining a mutable reference will erase the right value.
+            pub fn try_left_mut(&mut self) -> Result<&mut L, C::ToLeftError> {
+                self.inner
+                    .try_left_mut_with(|r| self.converter.convert_to_left(r))
+            }
+
+            /// Attempts to get a mutable reference to the right value, converting if necessary.
+            ///
+            /// If the right value is not available, attempts to convert the left value using the converter.
+            /// Note: Obtaining a mutable reference will erase the left value.
+            pub fn try_right_mut(&mut self) -> Result<&mut R, C::ToRightError> {
+                self.inner
+                    .try_right_mut_with(|l| self.converter.convert_to_right(l))
+            }
+
+            /// Attempts to consume the pair and return the left value, converting if necessary.
+            ///
+            /// If the left value is not available, attempts to convert the right value using the converter.
+            pub fn try_into_left(self) -> Result<L, C::ToLeftError> {
+                let converter = &self.converter;
+                self.inner
+                    .try_into_left_with(|r| converter.convert_to_left(&r))
+            }
+
+            /// Attempts to consume the pair and return the right value, converting if necessary.
+            ///
+            /// If the right value is not available, attempts to convert the left value using the converter.
+            pub fn try_into_right(self) -> Result<R, C::ToRightError> {
+                let converter = &self.converter;
+                self.inner
+                    .try_into_right_with(|l| converter.convert_to_right(&l))
+            }
+
+            /// Attempts to extract the left value, converting if necessary.
+            ///
+            /// If the left value is the only value in the pair, attempts to convert it to a right value before clearing.
+            /// Returns None if the left value doesn't exist.
+            /// Returns Err if conversion fails when needed.
+            pub fn try_extract_left(&mut self) -> Result<Option<L>, C::ToRightError> {
+                self.inner
+                    .try_extract_left_with(|l| self.converter.convert_to_right(l))
+            }
+
+            /// Attempts to extract the right value, converting if necessary.
+            ///
+            /// If the right value is the only value in the pair, attempts to convert it to a left value before clearing.
+            /// Returns None if the right value doesn't exist.
+            /// Returns Err if conversion fails when needed.
+            pub fn try_extract_right(&mut self) -> Result<Option<R>, C::ToLeftError> {
+                self.inner
+                    .try_extract_right_with(|r| self.converter.convert_to_left(r))
+            }
+        }
+
+        impl<L, R, C> $Pair<L, R, C>
+        where
+            C: $crate::Converter<L, R, ToLeftError = ::std::convert::Infallible>,
+        {
+            /// Returns a reference to the left value, converting from right if necessary.
+            ///
+            /// If the left value is not available, converts the right value using the converter.
+            /// This method is only available when the conversion is infallible.
+            pub fn left(&self) -> &L {
+                use $crate::pair::ResultExt as _;
+                self.try_left().into_ok2()
+            }
+
+            /// Returns a mutable reference to the left value, converting from right if necessary.
+            ///
+            /// If the left value is not available, converts the right value using the converter.
+            /// This method is only available when the conversion is infallible.
+            /// Note: Obtaining a mutable reference will erase the right value.
+            pub fn left_mut(&mut self) -> &mut L {
+                use $crate::pair::ResultExt as _;
+                self.try_left_mut().into_ok2()
+            }
+
+            /// Consumes the pair and returns the left value, converting from right if necessary.
+            ///
+            /// If the left value is not available, converts the right value using the converter.
+            /// This method is only available when the conversion is infallible.
+            pub fn into_left(self) -> L {
+                use $crate::pair::ResultExt as _;
+                self.try_into_left().into_ok2()
+            }
+
+            /// Extracts and returns the right value if it exists.
+            ///
+            /// If the right value is the only value in the pair, attempts to convert it to a left value before clearing.
+            /// Returns None if the right value doesn't exist.
+            /// This method is only available when the conversion is infallible.
+            pub fn extract_right(&mut self) -> Option<R> {
+                use $crate::pair::ResultExt as _;
+                self.try_extract_right().into_ok2()
+            }
+        }
+
+        impl<L, R, C> $Pair<L, R, C>
+        where
+            C: $crate::Converter<L, R, ToRightError = ::std::convert::Infallible>,
+        {
+            /// Returns a reference to the right value, converting from left if necessary.
+            ///
+            /// If the right value is not available, converts the left value using the converter.
+            /// This method is only available when the conversion is infallible.
+            pub fn right(&self) -> &R {
+                use $crate::pair::ResultExt as _;
+                self.try_right().into_ok2()
+            }
+
+            /// Returns a mutable reference to the right value, converting from left if necessary.
+            ///
+            /// If the right value is not available, converts the left value using the converter.
+            /// This method is only available when the conversion is infallible.
+            /// Note: Obtaining a mutable reference will erase the left value.
+            pub fn right_mut(&mut self) -> &mut R {
+                use $crate::pair::ResultExt as _;
+                self.try_right_mut().into_ok2()
+            }
+
+            /// Consumes the pair and returns the right value, converting from left if necessary.
+            ///
+            /// If the right value is not available, converts the left value using the converter.
+            /// This method is only available when the conversion is infallible.
+            pub fn into_right(self) -> R {
+                use $crate::pair::ResultExt as _;
+                self.try_into_right().into_ok2()
+            }
+
+            /// Extracts and returns the left value if it exists.
+            ///
+            /// If the left value is the only value in the pair, attempts to convert it to a right value before clearing.
+            /// Returns None if the left value doesn't exist.
+            /// This method is only available when the conversion is infallible.
+            pub fn extract_left(&mut self) -> Option<L> {
+                use $crate::pair::ResultExt as _;
+                self.try_extract_left().into_ok2()
+            }
+        }
+
+        impl<L: ::std::fmt::Debug, R: ::std::fmt::Debug, C> ::std::fmt::Debug for $Pair<L, R, C> {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.debug_tuple("Pair")
+                    .field(&self.left_opt())
+                    .field(&self.right_opt())
+                    .finish()
+            }
+        }
+
+        impl<L: PartialEq, R: PartialEq, C> PartialEq for $Pair<L, R, C> {
+            fn eq(&self, other: &Self) -> bool {
+                (self.left_opt(), self.right_opt()) == (other.left_opt(), other.right_opt())
+            }
+        }
+
+        impl<L: ::std::hash::Hash, R: ::std::hash::Hash, C> ::std::hash::Hash for $Pair<L, R, C> {
+            fn hash<H: ::std::hash::Hasher>(&self, state: &mut H) {
+                self.left_opt().hash(state);
+                self.right_opt().hash(state);
+            }
+        }
+
+        impl<L, R, C> From<$Pair<L, R, C>> for $crate::EitherOrBoth<L, R> {
+            fn from(pair: $Pair<L, R, C>) -> Self {
+                pair.inner.into_either_or_both()
+            }
+        }
+    };
+}
+
+pub(crate) use impl_pair_methods;
 
 /// A trait for bidirectional conversion between two types.
 ///
-/// This trait is used by [`Pair`] to convert between its left and right values.
+/// This trait is used by [`Pair`](crate::Pair) and [`sync::Pair`](crate::sync::Pair)
+/// to convert between their left and right values.
 ///
 /// # Example
 ///
@@ -810,7 +850,7 @@ pub trait Converter<L, R> {
 
 /// A standard converter using the `TryFrom` trait.
 ///
-/// This is the default converter used by [`Pair`] when no converter is specified.
+/// This is the default converter used by [`Pair`](crate::Pair) when no converter is specified.
 /// Note that this converter requires the `TryFrom<&L> for R` and `TryFrom<&R> for L`
 /// implementations, which are not typically implemented by the library authors.
 #[derive(Default, Debug, Clone)]
@@ -898,6 +938,8 @@ where
     }
 }
 
+type BoxedConvFn<In, Out, Err> = Box<dyn for<'a> Fn(&'a In) -> Result<Out, Err>>;
+
 /// A converter that uses boxed closures for conversions.
 ///
 /// This is similar to [`FnConverter`] but uses trait objects,
@@ -923,8 +965,8 @@ where
 /// assert_eq!(pair.try_left(), Ok(&42u8));
 /// ```
 pub struct BoxedFnConverter<L, R, EL = Infallible, ER = Infallible> {
-    to_left: Box<dyn for<'a> Fn(&'a R) -> Result<L, EL>>,
-    to_right: Box<dyn for<'a> Fn(&'a L) -> Result<R, ER>>,
+    to_left: BoxedConvFn<R, L, EL>,
+    to_right: BoxedConvFn<L, R, ER>,
 }
 
 impl<L, R, EL, ER> Debug for BoxedFnConverter<L, R, EL, ER> {
@@ -980,31 +1022,8 @@ impl<L, R, EL, ER> Converter<L, R> for BoxedFnConverter<L, R, EL, ER> {
     }
 }
 
-/// A private trait for [`OnceCell`] to use an unstable method [`OnceCell::get_or_try_init()`] in stable code.
-trait OnceCellExt<T> {
-    fn get_or_try_init2<E, F>(&self, init: F) -> Result<&T, E>
-    where
-        F: FnOnce() -> Result<T, E>;
-}
-
-impl<T> OnceCellExt<T> for OnceCell<T> {
-    fn get_or_try_init2<E, F>(&self, init: F) -> Result<&T, E>
-    where
-        F: FnOnce() -> Result<T, E>,
-    {
-        match self.get() {
-            Some(v) => Ok(v),
-            None => {
-                let v = init()?;
-                let _ = self.set(v);
-                Ok(self.get().expect("OnceCell should be initialized"))
-            }
-        }
-    }
-}
-
 /// A private trait for [`Result`] to use an unstable method [`Result::into_ok()`] in stable code.
-trait ResultExt<T, E> {
+pub(crate) trait ResultExt<T, E> {
     fn into_ok2(self) -> T
     where
         E: Into<Infallible>;
