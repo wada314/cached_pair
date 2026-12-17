@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use crate::*;
 use ::std::convert::Infallible;
 use ::std::num::TryFromIntError;
 
@@ -30,11 +30,9 @@ impl TryFrom<&Large> for Small {
     }
 }
 
-impl TryFrom<&Small> for Large {
-    type Error = Infallible;
-
-    fn try_from(value: &Small) -> Result<Self, Self::Error> {
-        Ok(Large(value.0 as u32))
+impl From<&Small> for Large {
+    fn from(value: &Small) -> Self {
+        Large(value.0 as u32)
     }
 }
 
@@ -305,19 +303,15 @@ fn test_pair_method_existence() {
     #[derive(Debug, Clone, PartialEq, Default)]
     struct B(u32);
 
-    impl TryFrom<&A> for B {
-        type Error = Infallible;
-
-        fn try_from(value: &A) -> Result<Self, Self::Error> {
-            Ok(B(value.0))
+    impl From<&A> for B {
+        fn from(value: &A) -> Self {
+            B(value.0)
         }
     }
 
-    impl TryFrom<&B> for A {
-        type Error = Infallible;
-
-        fn try_from(value: &B) -> Result<Self, Self::Error> {
-            Ok(A(value.0))
+    impl From<&B> for A {
+        fn from(value: &B) -> Self {
+            A(value.0)
         }
     }
 
@@ -327,8 +321,8 @@ fn test_pair_method_existence() {
     // Basic constructors
     let _: Pair<A, B> = Pair::from_left(A(42));
     let _: Pair<A, B> = Pair::from_right(B(100));
-    let _: Pair<A, B> = Pair::from_left_conv(A(42), StdConverter::default());
-    let _: Pair<A, B> = Pair::from_right_conv(B(100), StdConverter::default());
+    let _: Pair<A, B> = Pair::from_left_conv(A(42), StdConverter);
+    let _: Pair<A, B> = Pair::from_right_conv(B(100), StdConverter);
 
     // Reference getters
     let _: Option<&A> = pair.left_opt();
@@ -347,6 +341,8 @@ fn test_pair_method_existence() {
     let _: Option<&mut B> = pair_mut.right_opt_mut();
     let _: Result<&mut A, Infallible> = pair_mut.try_left_mut();
     let _: Result<&mut B, Infallible> = pair_mut.try_right_mut();
+    let _: &mut A = pair_mut.left_mut();
+    let _: &mut B = pair_mut.right_mut();
     let _: Result<&mut A, &str> = unsafe { pair_mut.try_left_mut_with(|r| Ok(A(r.0))) };
     let _: Result<&mut B, &str> = unsafe { pair_mut.try_right_mut_with(|l| Ok(B(l.0))) };
     let _: &mut A = unsafe { pair_mut.left_mut_with(|r| A(r.0)) };
@@ -521,10 +517,17 @@ fn test_try_extract_drop_and_panic_safety() {
 }
 
 #[test]
-fn test_once_cell_get_or_try_init2_reentrant() {
+fn test_once_cell_get_or_try_init_reentrant() {
+    use crate::pair::CellStorage;
+    use crate::unsync::UnsyncCell;
+    use ::std::cell::OnceCell;
+
     let cell = OnceCell::new();
-    let result = cell.get_or_try_init2(|| {
-        assert_eq!(cell.get_or_try_init2(|| Ok::<i32, ()>(1)), Ok(&1));
+    let result = UnsyncCell::get_or_try_init(&cell, || {
+        assert_eq!(
+            UnsyncCell::get_or_try_init(&cell, || Ok::<i32, ()>(1)),
+            Ok(&1)
+        );
         Ok::<i32, ()>(2)
     });
     assert_eq!(result, Ok(&1));

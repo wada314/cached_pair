@@ -76,4 +76,42 @@ let pair: Pair<Small, Large> = Pair::from_right(Large(300));
 assert!(pair.try_left().is_err());
 ```
 
+### Thread-safe `sync::Pair`
+
+`cached_pair::Pair` uses `std::cell::OnceCell` internally and is not `Sync`.
+If you need to share a pair across multiple threads (for example, inside `Arc`), use
+`cached_pair::sync::Pair`, which is backed by `std::sync::OnceLock`:
+
+```rust
+use cached_pair::{fn_converter, sync::Pair};
+use std::convert::Infallible;
+use std::sync::Arc;
+
+let converter = fn_converter(
+    |s: &String| s.parse::<i32>(),
+    |i: &i32| Ok::<String, Infallible>(i.to_string()),
+);
+
+let pair = Arc::new(Pair::from_right_conv("42".to_string(), converter));
+
+let pair2 = Arc::clone(&pair);
+std::thread::spawn(move || {
+    assert_eq!(pair2.try_left(), Ok(&42));
+})
+.join()
+.unwrap();
+
+assert_eq!(pair.left_opt(), Some(&42));
+```
+
+Like `std::sync::OnceLock`, `sync::Pair<L, R, C>` implements `Send` when `L, R, C: Send` and
+`Sync` when `L, R: Send + Sync` and `C: Sync`, while remaining usable with `!Send` / `!Sync`
+types on a single thread. `Pair` and `sync::Pair` also implement `From` for each other, moving
+any already-cached value without invoking the converter.
+
+### Features
+
+- `itertools`: Re-exports `itertools::EitherOrBoth` instead of using the built-in `EitherOrBoth` enum.
+- `nightly`: Uses `#![feature(once_cell_try)]` (`OnceLock::get_or_try_init`) directly, avoiding the auxiliary `Mutex<()>` inside `sync::Pair`. Requires a nightly Rust toolchain (do not enable `--all-features` on stable).
+
 [`itertools`]: https://crates.io/crates/itertools
