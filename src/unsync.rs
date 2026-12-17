@@ -60,8 +60,7 @@ impl CellStorage for UnsyncCell {
             Some(v) => Ok(v),
             None => {
                 let v = init()?;
-                let _ = cell.set(v);
-                Ok(cell.get().expect("OnceCell should be initialized"))
+                Ok(cell.get_or_init(|| v))
             }
         }
     }
@@ -84,6 +83,8 @@ impl CellStorage for UnsyncCell {
 ///
 /// This variant uses [`std::cell::OnceCell`] internally and is `!Sync`.
 /// For a thread-safe variant backed by [`std::sync::OnceLock`], use [`sync::Pair`](crate::sync::Pair).
+/// Both types implement `From` for each other, moving any already-cached value without invoking
+/// the converter.
 ///
 /// # Mutable accessors
 ///
@@ -91,12 +92,18 @@ impl CellStorage for UnsyncCell {
 /// This is because this pair is designed so that one side of the pair is a cache of the other side,
 /// so once either side is mutated, the other side becomes dirty and should be cleared.
 ///
+/// # Equality and hashing
+///
+/// `PartialEq` and `Hash` compare and hash only the currently cached state
+/// `(self.left_opt(), self.right_opt())` without triggering conversion. As a result, comparing
+/// or hashing a pair before and after lazy initialization (even via `&self` methods) can yield
+/// different outcomes, and `Eq` is intentionally not implemented.
+///
 /// # Example
 ///
 /// ```rust
 /// use cached_pair::{Pair, fn_converter};
 /// use std::convert::Infallible;
-/// use std::num::ParseIntError;
 ///
 /// // Define a converter between i32 and String using fn_converter
 /// let converter = fn_converter(

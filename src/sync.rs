@@ -38,7 +38,8 @@
 //!   or panics, the cell remains uninitialized and is never poisoned; subsequent calls can retry
 //!   the conversion.
 //! - **Re-entrancy**: Re-entrantly initializing the same `Pair` from inside its own converter or
-//!   `*_with` closure will deadlock (matching `std::sync::OnceLock`).
+//!   `*_with` closure is unspecified and may deadlock or panic (matching `std::sync::OnceLock`
+//!   and `std::sync::Mutex`).
 
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,9 @@ use ::std::sync::OnceLock;
 use crate::pair::{impl_pair_methods, CellStorage, PairInner};
 use crate::StdConverter;
 
+// On stable, `init_lock: Mutex<()>` adds 8-16 bytes of overhead per cell on typical 64-bit
+// platforms so `get_or_try_init` guarantees single execution with zero external dependencies and
+// zero `unsafe`. The opt-in `nightly` feature omits this mutex via `OnceLock::get_or_try_init`.
 pub(crate) struct TryOnceLock<T> {
     cell: OnceLock<T>,
     #[cfg(not(feature = "nightly"))]
@@ -105,11 +109,7 @@ impl<T> TryOnceLock<T> {
                 return Ok(v);
             }
             let v = init()?;
-            let _ = self.cell.set(v);
-            Ok(self
-                .cell
-                .get()
-                .expect("OnceLock must be initialized after set"))
+            Ok(self.cell.get_or_init(|| v))
         }
     }
 }
@@ -171,6 +171,8 @@ impl CellStorage for SyncCell {
 /// Like [`std::sync::OnceLock`], `sync::Pair` does not impose `Send` or `Sync` bounds on the
 /// type itself or its methods, so `!Send` / `!Sync` types can also be stored and accessed on a
 /// single thread.
+/// Both `sync::Pair` and [`unsync::Pair`](crate::unsync::Pair) implement `From` for each other,
+/// moving any already-cached value without invoking the converter.
 ///
 /// # Concurrent initialization
 ///
@@ -180,7 +182,16 @@ impl CellStorage for SyncCell {
 /// cell remains uninitialized (unpoisoned) so subsequent calls may retry.
 ///
 /// Re-entrantly initializing the same pair from inside its own conversion function is not
-/// supported and will deadlock.
+/// supported; the outcome is unspecified and may deadlock or panic.
+///
+/// # Equality and hashing
+///
+/// `PartialEq` and `Hash` inspect only the currently cached state
+/// `(self.left_opt(), self.right_opt())` without triggering conversion. As a result, comparing
+/// or hashing a pair can change if another thread concurrently initializes the opposite side (and
+/// `Eq` is intentionally not implemented). Self-comparison `p == p` uses a single snapshot so
+/// reflexivity holds even under concurrent initialization (except when the underlying values
+/// themselves are non-reflexive, such as `f64::NAN`).
 ///
 /// # Example
 ///

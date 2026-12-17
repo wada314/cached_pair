@@ -20,10 +20,11 @@ use ::std::convert::Infallible;
 use ::std::hash::{Hash, Hasher};
 use ::std::marker::PhantomData;
 use ::std::num::TryFromIntError;
-use ::std::panic::{catch_unwind, AssertUnwindSafe};
+use ::std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use ::std::rc::Rc;
 use ::std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use ::std::sync::Barrier;
+use ::std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 struct Small(u8);
@@ -292,6 +293,8 @@ fn test_sync_pair_method_existence() {
     let _: Option<&mut B> = pair_mut.right_opt_mut();
     let _: Result<&mut A, Infallible> = pair_mut.try_left_mut();
     let _: Result<&mut B, Infallible> = pair_mut.try_right_mut();
+    let _: &mut A = pair_mut.left_mut();
+    let _: &mut B = pair_mut.right_mut();
     let _: Result<&mut A, &str> = unsafe { pair_mut.try_left_mut_with(|r| Ok(A(r.0))) };
     let _: Result<&mut B, &str> = unsafe { pair_mut.try_right_mut_with(|l| Ok(B(l.0))) };
     let _: &mut A = unsafe { pair_mut.left_mut_with(|r| A(r.0)) };
@@ -335,9 +338,13 @@ fn test_sync_pair_method_existence() {
 fn test_sync_pair_send_sync_bounds() {
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
+    fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
 
     assert_send::<Pair<i32, String>>();
     assert_sync::<Pair<i32, String>>();
+    assert_unwind_safe::<Pair<i32, String>>();
+    assert_ref_unwind_safe::<Pair<i32, String>>();
 
     // L, R: Send + Sync and C: Sync (even if C: !Send) => Sync
     struct SyncNotSendConverter(PhantomData<*const ()>);
@@ -345,18 +352,28 @@ fn test_sync_pair_send_sync_bounds() {
     unsafe impl Sync for SyncNotSendConverter {}
     assert_sync::<Pair<i32, String, SyncNotSendConverter>>();
 
-    // L, R, C: Send (even if !Sync) => Send
+    // L, R, C: Send (even if !Sync) => Send; verify moving across threads works
     struct SendNotSync(Cell<i32>);
     assert_send::<Pair<SendNotSync, i32>>();
-    let send_pair = Pair::<SendNotSync, i32>::from_left(SendNotSync(Cell::new(7)));
-    assert_eq!(send_pair.left_opt().unwrap().0.get(), 7);
+    let conv = fn_converter(
+        |r: &i32| Ok::<SendNotSync, Infallible>(SendNotSync(Cell::new(*r))),
+        |l: &SendNotSync| Ok::<i32, Infallible>(l.0.get()),
+    );
+    let send_pair = Pair::from_left_conv(SendNotSync(Cell::new(7)), conv);
+    let moved_right = std::thread::spawn(move || *send_pair.right())
+        .join()
+        .unwrap();
+    assert_eq!(moved_right, 7);
 
-    // Generic propagation matching puroro::Lazy<M>
-    fn assert_generic_send_sync<L: Send + Sync, R: Send + Sync, C: Send + Sync>() {
+    // Exact generic propagation bounds matching `OnceLock`
+    fn assert_generic_send<L: Send, R: Send, C: Send>() {
         assert_send::<Pair<L, R, C>>();
+    }
+    fn assert_generic_sync<L: Send + Sync, R: Send + Sync, C: Sync>() {
         assert_sync::<Pair<L, R, C>>();
     }
-    assert_generic_send_sync::<i32, Vec<u8>, StdConverter>();
+    assert_generic_send::<SendNotSync, Vec<u8>, StdConverter>();
+    assert_generic_sync::<i32, Vec<u8>, SyncNotSendConverter>();
 }
 
 #[test]
@@ -473,8 +490,8 @@ fn test_unsync_sync_conversions_without_calling_converter() {
     assert_eq!(u2.right_opt(), Some(&"20".to_string()));
     assert_eq!(calls.get(), 0);
 
-    // Both cached
-    let u = UnsyncPair::from_right_conv("30".to_string(), conv);
+    // GivenRight Both cached
+    let u = UnsyncPair::from_right_conv("30".to_string(), conv.clone());
     assert_eq!(u.try_left(), Ok(&30));
     assert_eq!(calls.get(), 1);
 
@@ -485,6 +502,19 @@ fn test_unsync_sync_conversions_without_calling_converter() {
     let u2 = UnsyncPair::from(s);
     assert_eq!(u2.as_ref(), EitherOrBoth::Both(&30, &"30".to_string()));
     assert_eq!(calls.get(), 1);
+
+    // GivenLeft Both cached
+    let u = UnsyncPair::<i32, String, _>::from_left_conv(40, conv);
+    assert_eq!(u.try_right(), Ok(&"40".to_string()));
+    assert_eq!(calls.get(), 2);
+
+    let s = Pair::from(u);
+    assert_eq!(s.as_ref(), EitherOrBoth::Both(&40, &"40".to_string()));
+    assert_eq!(calls.get(), 2);
+
+    let u2 = UnsyncPair::from(s);
+    assert_eq!(u2.as_ref(), EitherOrBoth::Both(&40, &"40".to_string()));
+    assert_eq!(calls.get(), 2);
 }
 
 #[test]
@@ -735,4 +765,331 @@ fn test_sync_pair_concurrent_readers_and_clone() {
     });
 
     assert_eq!(pair.as_ref(), EitherOrBoth::Both(&314, &"314".to_string()));
+}
+
+#[test]
+fn test_sync_pair_waiter_retries_after_concurrent_error() {
+    struct ContendedErrorConverter {
+        entered: Barrier,
+        first_attempt: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl Converter<i32, String> for ContendedErrorConverter {
+        type ToLeftError = &'static str;
+        type ToRightError = Infallible;
+
+        fn convert_to_left(&self, right: &String) -> Result<i32, Self::ToLeftError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.first_attempt.swap(false, Ordering::SeqCst) {
+                self.entered.wait();
+                std::thread::sleep(Duration::from_millis(20));
+                Err("transient error")
+            } else {
+                right.parse().map_err(|_| "parse error")
+            }
+        }
+
+        fn convert_to_right(&self, left: &i32) -> Result<String, Self::ToRightError> {
+            Ok(left.to_string())
+        }
+    }
+
+    let pair = Pair::from_right_conv(
+        "99".to_string(),
+        ContendedErrorConverter {
+            entered: Barrier::new(2),
+            first_attempt: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        },
+    );
+
+    std::thread::scope(|s| {
+        let pair_ref = &pair;
+        let t1 = s.spawn(move || pair_ref.try_left());
+        let t2 = s.spawn(move || {
+            pair_ref.converter().entered.wait();
+            pair_ref.try_left()
+        });
+
+        assert_eq!(t1.join().unwrap(), Err("transient error"));
+        assert_eq!(t2.join().unwrap(), Ok(&99));
+    });
+
+    assert_eq!(pair.converter().calls.load(Ordering::SeqCst), 2);
+    assert_eq!(pair.left_opt(), Some(&99));
+}
+
+#[test]
+fn test_sync_pair_waiter_retries_after_concurrent_panic() {
+    struct ContendedPanicConverter {
+        entered: Barrier,
+        first_attempt: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl Converter<i32, String> for ContendedPanicConverter {
+        type ToLeftError = std::num::ParseIntError;
+        type ToRightError = Infallible;
+
+        fn convert_to_left(&self, right: &String) -> Result<i32, Self::ToLeftError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.first_attempt.swap(false, Ordering::SeqCst) {
+                self.entered.wait();
+                std::thread::sleep(Duration::from_millis(20));
+                panic!("boom while waiter is blocked");
+            }
+            right.parse()
+        }
+
+        fn convert_to_right(&self, left: &i32) -> Result<String, Self::ToRightError> {
+            Ok(left.to_string())
+        }
+    }
+
+    let pair = Pair::from_right_conv(
+        "88".to_string(),
+        ContendedPanicConverter {
+            entered: Barrier::new(2),
+            first_attempt: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        },
+    );
+
+    std::thread::scope(|s| {
+        let pair_ref = &pair;
+        let t1 = s.spawn(move || catch_unwind(AssertUnwindSafe(|| pair_ref.try_left().cloned())));
+        let t2 = s.spawn(move || {
+            pair_ref.converter().entered.wait();
+            pair_ref.try_left()
+        });
+
+        assert!(t1.join().unwrap().is_err());
+        assert_eq!(t2.join().unwrap(), Ok(&88));
+    });
+
+    assert_eq!(pair.converter().calls.load(Ordering::SeqCst), 2);
+    assert_eq!(pair.left_opt(), Some(&88));
+}
+
+#[test]
+fn test_sync_pair_panic_then_mut_invalidation_then_reconvert() {
+    let should_panic = AtomicBool::new(true);
+    let converter = fn_converter(
+        |r: &String| r.parse::<i32>(),
+        |l: &i32| -> Result<String, Infallible> {
+            if should_panic.swap(false, Ordering::SeqCst) {
+                panic!("boom on to_right");
+            }
+            Ok(l.to_string())
+        },
+    );
+
+    let mut pair = Pair::from_left_conv(10, converter);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = pair.try_right();
+    }));
+    assert!(res.is_err());
+    assert_eq!(pair.right_opt(), None);
+
+    // Mutate left via `&mut self` (keeps the same TryOnceLock after panic) and re-convert.
+    *pair.left_opt_mut().unwrap() = 20;
+    assert_eq!(pair.right(), "20");
+    assert_eq!(pair.right_opt(), Some(&"20".to_string()));
+}
+
+#[test]
+fn test_sync_pair_partial_eq_self_reflexivity_and_nan() {
+    let conv = fn_converter(
+        |r: &String| r.parse::<i32>(),
+        |l: &i32| -> Result<String, Infallible> {
+            std::thread::yield_now();
+            Ok(l.to_string())
+        },
+    );
+    let pair = Pair::from_left_conv(42, conv);
+    let barrier = Barrier::new(2);
+
+    std::thread::scope(|s| {
+        let pair_ref = &pair;
+        let barrier_ref = &barrier;
+        s.spawn(move || {
+            barrier_ref.wait();
+            assert_eq!(pair_ref.right(), "42");
+        });
+        s.spawn(move || {
+            barrier_ref.wait();
+            for _ in 0..64 {
+                assert_eq!(pair_ref, pair_ref);
+            }
+        });
+    });
+
+    // Self-comparison preserves underlying non-reflexive types such as f64::NAN.
+    let nan_conv = fn_converter(
+        |r: &f64| Ok::<f64, Infallible>(*r),
+        |l: &f64| Ok::<f64, Infallible>(*l),
+    );
+    let nan_pair = Pair::<f64, f64, _>::from_left_conv(f64::NAN, nan_conv);
+    assert_ne!(nan_pair, nan_pair);
+}
+
+#[test]
+fn test_sync_pair_zst() {
+    let calls = AtomicUsize::new(0);
+    let conv = fn_converter(
+        |_: &()| -> Result<(), Infallible> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        |_: &()| -> Result<(), Infallible> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+
+    let mut pair = Pair::from_left_conv((), conv);
+    assert_eq!(pair.as_ref(), EitherOrBoth::Left(&()));
+    assert_eq!(pair.try_right(), Ok(&()));
+    assert_eq!(pair.as_ref(), EitherOrBoth::Both(&(), &()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(pair.left_opt_mut(), Some(&mut ()));
+    assert_eq!(pair.right_opt(), None);
+    assert_eq!(pair.try_extract_left(), Ok(Some(())));
+    assert_eq!(pair.left_opt(), None);
+    assert_eq!(pair.right_opt(), Some(&()));
+    assert_eq!(pair.try_into_right(), Ok(()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_sync_pair_concurrent_try_with() {
+    const THREADS: usize = 8;
+
+    let pair_left = Pair::<i32, String>::from_right("101".to_string());
+    let barrier = Barrier::new(THREADS);
+    let calls = AtomicUsize::new(0);
+    let left_ptrs: Vec<usize> = std::thread::scope(|s| {
+        let pair_ref = &pair_left;
+        let barrier_ref = &barrier;
+        let calls_ref = &calls;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    let r = unsafe {
+                        pair_ref.try_left_with(|s| {
+                            calls_ref.fetch_add(1, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            s.parse()
+                        })
+                    }
+                    .unwrap();
+                    assert_eq!(*r, 101);
+                    r as *const i32 as usize
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(left_ptrs.windows(2).all(|w| w[0] == w[1]));
+
+    let pair_right = Pair::<i32, String>::from_left(202);
+    let barrier = Barrier::new(THREADS);
+    let calls = AtomicUsize::new(0);
+    let right_ptrs: Vec<usize> = std::thread::scope(|s| {
+        let pair_ref = &pair_right;
+        let barrier_ref = &barrier;
+        let calls_ref = &calls;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    let r = unsafe {
+                        pair_ref.try_right_with(|l| {
+                            calls_ref.fetch_add(1, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            Ok::<String, Infallible>(l.to_string())
+                        })
+                    }
+                    .unwrap();
+                    assert_eq!(r, "202");
+                    r as *const String as usize
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(right_ptrs.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn test_sync_pair_try_extract_drop_and_panic_safety() {
+    let converter = fn_converter(
+        |r: &String| -> Result<String, &'static str> {
+            match r.as_str() {
+                "err" => Err("to_left_error"),
+                "panic" => panic!("to_left_panic"),
+                _ => Ok(format!("left:{r}")),
+            }
+        },
+        |l: &String| -> Result<String, &'static str> {
+            match l.as_str() {
+                "err" => Err("to_right_error"),
+                "panic" => panic!("to_right_panic"),
+                _ => Ok(format!("right:{l}")),
+            }
+        },
+    );
+
+    let mut pair = Pair::from_left_conv(String::from("val"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_left_with(|l| converter.convert_to_right(l)) },
+        Ok(Some(String::from("val")))
+    );
+    assert_eq!(pair.left_opt(), None);
+    assert_eq!(pair.right_opt(), Some(&String::from("right:val")));
+
+    let mut pair = Pair::from_right_conv(String::from("val"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_right_with(|r| converter.convert_to_left(r)) },
+        Ok(Some(String::from("val")))
+    );
+    assert_eq!(pair.right_opt(), None);
+    assert_eq!(pair.left_opt(), Some(&String::from("left:val")));
+
+    let mut pair = Pair::from_left_conv(String::from("err"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_left_with(|l| converter.convert_to_right(l)) },
+        Err("to_right_error")
+    );
+    assert_eq!(pair.left_opt(), Some(&String::from("err")));
+    assert_eq!(pair.right_opt(), None);
+
+    let mut pair = Pair::from_right_conv(String::from("err"), converter.clone());
+    assert_eq!(
+        unsafe { pair.try_extract_right_with(|r| converter.convert_to_left(r)) },
+        Err("to_left_error")
+    );
+    assert_eq!(pair.right_opt(), Some(&String::from("err")));
+    assert_eq!(pair.left_opt(), None);
+
+    let mut pair = Pair::from_left_conv(String::from("panic"), converter.clone());
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        pair.try_extract_left_with(|l| converter.convert_to_right(l))
+    }));
+    assert!(res.is_err());
+    assert_eq!(pair.left_opt(), Some(&String::from("panic")));
+    assert_eq!(pair.right_opt(), None);
+
+    let mut pair = Pair::from_right_conv(String::from("panic"), converter.clone());
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        pair.try_extract_right_with(|r| converter.convert_to_left(r))
+    }));
+    assert!(res.is_err());
+    assert_eq!(pair.right_opt(), Some(&String::from("panic")));
+    assert_eq!(pair.left_opt(), None);
 }

@@ -106,11 +106,12 @@ assert_eq!(pair.left_opt(), Some(&42));
 
 Like `std::sync::OnceLock`, `sync::Pair<L, R, C>` implements `Send` when `L, R, C: Send` and
 `Sync` when `L, R: Send + Sync` and `C: Sync`, while remaining usable with `!Send` / `!Sync`
-types on a single thread.
+types on a single thread. `Pair` and `sync::Pair` also implement `From` for each other, moving
+any already-cached value without invoking the converter.
 
 ### Features
 
 - `itertools`: Re-exports `itertools::EitherOrBoth` instead of using the built-in `EitherOrBoth` enum.
-- `nightly`: Uses `#![feature(once_cell_try)]` (`OnceLock::get_or_try_init`) directly, avoiding the auxiliary `Mutex<()>` inside `sync::Pair`.
+- `nightly`: Uses `#![feature(once_cell_try)]` (`OnceLock::get_or_try_init`) directly, avoiding the auxiliary `Mutex<()>` inside `sync::Pair`. Requires a nightly Rust toolchain (do not enable `--all-features` on stable).
 
 [`itertools`]: https://crates.io/crates/itertools

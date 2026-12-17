@@ -341,6 +341,8 @@ fn test_pair_method_existence() {
     let _: Option<&mut B> = pair_mut.right_opt_mut();
     let _: Result<&mut A, Infallible> = pair_mut.try_left_mut();
     let _: Result<&mut B, Infallible> = pair_mut.try_right_mut();
+    let _: &mut A = pair_mut.left_mut();
+    let _: &mut B = pair_mut.right_mut();
     let _: Result<&mut A, &str> = unsafe { pair_mut.try_left_mut_with(|r| Ok(A(r.0))) };
     let _: Result<&mut B, &str> = unsafe { pair_mut.try_right_mut_with(|l| Ok(B(l.0))) };
     let _: &mut A = unsafe { pair_mut.left_mut_with(|r| A(r.0)) };

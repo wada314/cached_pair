@@ -12,11 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A pair of values where one can be converted to the other.
-//!
-//! This data structure caches the converted value to avoid redundant conversion.
-//! See the document of [`Pair`](crate::Pair) and [`sync::Pair`](crate::sync::Pair) for more details.
-
 #[cfg(test)]
 mod tests;
 
@@ -381,7 +376,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn left_with<F: FnOnce(&R) -> L>(&self, f: F) -> &L {
                 use $crate::pair::ResultExt as _;
-                self.try_left_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                self.inner
+                    .try_left_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
                     .into_ok2()
             }
 
@@ -394,7 +390,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn right_with<F: FnOnce(&L) -> R>(&self, f: F) -> &R {
                 use $crate::pair::ResultExt as _;
-                self.try_right_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                self.inner
+                    .try_right_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
                     .into_ok2()
             }
 
@@ -434,7 +431,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn left_mut_with<F: FnOnce(&R) -> L>(&mut self, f: F) -> &mut L {
                 use $crate::pair::ResultExt as _;
-                self.try_left_mut_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                self.inner
+                    .try_left_mut_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
                     .into_ok2()
             }
 
@@ -448,7 +446,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn right_mut_with<F: FnOnce(&L) -> R>(&mut self, f: F) -> &mut R {
                 use $crate::pair::ResultExt as _;
-                self.try_right_mut_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                self.inner
+                    .try_right_mut_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
                     .into_ok2()
             }
 
@@ -489,7 +488,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn into_left_with<F: FnOnce(R) -> L>(self, f: F) -> L {
                 use $crate::pair::ResultExt as _;
-                self.try_into_left_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                self.inner
+                    .try_into_left_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
                     .into_ok2()
             }
 
@@ -502,7 +502,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn into_right_with<F: FnOnce(L) -> R>(self, f: F) -> R {
                 use $crate::pair::ResultExt as _;
-                self.try_into_right_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                self.inner
+                    .try_into_right_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
                     .into_ok2()
             }
 
@@ -553,7 +554,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn extract_left_with<F: FnOnce(&L) -> R>(&mut self, f: F) -> Option<L> {
                 use $crate::pair::ResultExt as _;
-                self.try_extract_left_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
+                self.inner
+                    .try_extract_left_with(|l| Ok::<R, ::std::convert::Infallible>(f(l)))
                     .into_ok2()
             }
 
@@ -567,7 +569,8 @@ macro_rules! impl_pair_methods {
             /// Inconsistent conversions may lead to invalid state.
             pub unsafe fn extract_right_with<F: FnOnce(&R) -> L>(&mut self, f: F) -> Option<R> {
                 use $crate::pair::ResultExt as _;
-                self.try_extract_right_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
+                self.inner
+                    .try_extract_right_with(|r| Ok::<L, ::std::convert::Infallible>(f(r)))
                     .into_ok2()
             }
 
@@ -786,6 +789,10 @@ macro_rules! impl_pair_methods {
 
         impl<L: PartialEq, R: PartialEq, C> PartialEq for $Pair<L, R, C> {
             fn eq(&self, other: &Self) -> bool {
+                if ::std::ptr::eq(self, other) {
+                    let snap = (self.left_opt(), self.right_opt());
+                    return snap == snap;
+                }
                 (self.left_opt(), self.right_opt()) == (other.left_opt(), other.right_opt())
             }
         }
@@ -850,7 +857,8 @@ pub trait Converter<L, R> {
 
 /// A standard converter using the `TryFrom` trait.
 ///
-/// This is the default converter used by [`Pair`](crate::Pair) when no converter is specified.
+/// This is the default converter used by [`Pair`](crate::Pair) and [`sync::Pair`](crate::sync::Pair)
+/// when no converter is specified.
 /// Note that this converter requires the `TryFrom<&L> for R` and `TryFrom<&R> for L`
 /// implementations, which are not typically implemented by the library authors.
 #[derive(Default, Debug, Clone)]
@@ -944,6 +952,11 @@ type BoxedConvFn<In, Out, Err> = Box<dyn for<'a> Fn(&'a In) -> Result<Out, Err>>
 ///
 /// This is similar to [`FnConverter`] but uses trait objects,
 /// making its type always descriptable.
+///
+/// Note that the boxed trait objects do not require `Send` or `Sync`, so `BoxedFnConverter`
+/// is `!Send` and `!Sync`. To share a [`sync::Pair`](crate::sync::Pair) across threads, use
+/// [`StdConverter`], [`FnConverter`] with `Send + Sync` closures, or a custom [`Converter`]
+/// implementation.
 ///
 /// # Example
 ///
