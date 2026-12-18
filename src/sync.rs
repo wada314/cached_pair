@@ -1,8 +1,9 @@
-//! Thread-safe (`std::sync::OnceLock`-backed) [`Pair`] implementation.
+//! Thread-safe (`std::sync::OnceLock`-backed) [`Pair`] and [`BoxedFnConverter`] implementations.
 //!
 //! [`sync::Pair`](Pair) mirrors [`cached_pair::Pair`](crate::Pair), but uses
 //! [`std::sync::OnceLock`] internally so that pairs can be safely shared and lazily converted
-//! across multiple threads.
+//! across multiple threads. For type-erased closure converters that can also be shared across
+//! threads, use [`BoxedFnConverter`] / [`boxed_fn_converter()`].
 //!
 //! # `Send` and `Sync` behavior
 //!
@@ -30,12 +31,14 @@
 #[cfg(test)]
 mod tests;
 
+use ::std::convert::Infallible;
+use ::std::fmt::Debug;
 #[cfg(not(feature = "nightly"))]
 use ::std::sync::Mutex;
 use ::std::sync::OnceLock;
 
 use crate::pair::{impl_pair_methods, CellStorage, PairInner};
-use crate::StdConverter;
+use crate::{Converter, StdConverter};
 
 // On stable, `init_lock: Mutex<()>` adds 8-16 bytes of overhead per cell on typical 64-bit
 // platforms so `get_or_try_init` guarantees single execution with zero external dependencies and
@@ -222,5 +225,102 @@ impl<L, R, C> From<crate::unsync::Pair<L, R, C>> for Pair<L, R, C> {
             inner: pair.inner.convert_storage(),
             converter: pair.converter,
         }
+    }
+}
+
+type BoxedSyncConvFn<In, Out, Err> = Box<dyn for<'a> Fn(&'a In) -> Result<Out, Err> + Send + Sync>;
+
+/// A thread-safe converter that uses boxed `Send + Sync` closures for conversions.
+///
+/// This is the thread-safe counterpart to [`cached_pair::BoxedFnConverter`](crate::BoxedFnConverter),
+/// allowing [`sync::Pair`](Pair) with a descriptable closure converter type to be sent and shared
+/// across threads (for example, inside [`std::sync::Arc`]).
+///
+/// This type implements `Send` and `Sync`, and can also be converted into
+/// [`cached_pair::BoxedFnConverter`](crate::BoxedFnConverter) via `From` without extra allocation.
+///
+/// # Example
+///
+/// ```rust
+/// use cached_pair::sync::{boxed_fn_converter, BoxedFnConverter, Pair};
+/// use std::convert::Infallible;
+/// use std::num::TryFromIntError;
+/// use std::sync::Arc;
+///
+/// let converter = boxed_fn_converter(
+///     // Right to left
+///     |i: &i32| -> Result<u8, TryFromIntError> { (*i - 100).try_into() },
+///     // Left to right
+///     |u: &u8| -> Result<i32, Infallible> { Ok((*u as i32) + 100) },
+/// );
+///
+/// let pair: Arc<Pair<u8, i32, BoxedFnConverter<u8, i32, TryFromIntError, Infallible>>> =
+///     Arc::new(Pair::from_right_conv(142i32, converter));
+///
+/// let pair_clone = Arc::clone(&pair);
+/// std::thread::spawn(move || {
+///     assert_eq!(pair_clone.try_left(), Ok(&42u8));
+/// })
+/// .join()
+/// .unwrap();
+///
+/// assert_eq!(pair.left_opt(), Some(&42u8));
+/// ```
+pub struct BoxedFnConverter<L, R, EL = Infallible, ER = Infallible> {
+    pub(crate) to_left: BoxedSyncConvFn<R, L, EL>,
+    pub(crate) to_right: BoxedSyncConvFn<L, R, ER>,
+}
+
+impl<L, R, EL, ER> Debug for BoxedFnConverter<L, R, EL, ER> {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.debug_struct("BoxedFnConverter")
+            .field("to_left", &"<boxed function>")
+            .field("to_right", &"<boxed function>")
+            .finish()
+    }
+}
+
+/// Creates a new thread-safe [`BoxedFnConverter`] from two `Send + Sync` closures.
+///
+/// This is the thread-safe counterpart to
+/// [`cached_pair::boxed_fn_converter()`](crate::boxed_fn_converter).
+/// The resulting converter has a descriptable type and implements `Send + Sync`.
+///
+/// # Example
+///
+/// ```rust
+/// use cached_pair::sync::{boxed_fn_converter, Pair};
+/// use std::convert::Infallible;
+/// use std::num::TryFromIntError;
+///
+/// let converter = boxed_fn_converter(
+///     |i: &i32| -> Result<u8, TryFromIntError> { (*i - 100).try_into() },
+///     |u: &u8| -> Result<i32, Infallible> { Ok((*u as i32) + 100) },
+/// );
+///
+/// let pair = Pair::from_right_conv(142i32, converter);
+/// assert_eq!(pair.try_left(), Ok(&42u8));
+/// ```
+pub fn boxed_fn_converter<L, R, F, G, EL, ER>(f: F, g: G) -> BoxedFnConverter<L, R, EL, ER>
+where
+    for<'a> F: Fn(&'a R) -> Result<L, EL> + Send + Sync + 'static,
+    for<'a> G: Fn(&'a L) -> Result<R, ER> + Send + Sync + 'static,
+{
+    BoxedFnConverter {
+        to_left: Box::new(f),
+        to_right: Box::new(g),
+    }
+}
+
+impl<L, R, EL, ER> Converter<L, R> for BoxedFnConverter<L, R, EL, ER> {
+    type ToLeftError = EL;
+    type ToRightError = ER;
+
+    fn convert_to_left(&self, right: &R) -> Result<L, Self::ToLeftError> {
+        (self.to_left)(right)
+    }
+
+    fn convert_to_right(&self, left: &L) -> Result<R, Self::ToRightError> {
+        (self.to_right)(left)
     }
 }

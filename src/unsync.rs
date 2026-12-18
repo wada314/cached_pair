@@ -23,6 +23,8 @@ use ::std::cell::OnceCell;
 use crate::pair::{impl_pair_methods, CellStorage, PairInner};
 use crate::StdConverter;
 
+pub use crate::pair::{boxed_fn_converter, BoxedFnConverter};
+
 pub(crate) struct UnsyncCell;
 
 impl CellStorage for UnsyncCell {

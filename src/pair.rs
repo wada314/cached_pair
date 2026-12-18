@@ -954,7 +954,9 @@ type BoxedConvFn<In, Out, Err> = Box<dyn for<'a> Fn(&'a In) -> Result<Out, Err>>
 /// making its type always descriptable.
 ///
 /// Note that the boxed trait objects do not require `Send` or `Sync`, so `BoxedFnConverter`
-/// is `!Send` and `!Sync`. To share a [`sync::Pair`](crate::sync::Pair) across threads, use
+/// is `!Send` and `!Sync`. To share a [`sync::Pair`](crate::sync::Pair) across threads with a
+/// descriptable closure converter, use [`sync::BoxedFnConverter`](crate::sync::BoxedFnConverter)
+/// (created via [`sync::boxed_fn_converter()`](crate::sync::boxed_fn_converter)), or use
 /// [`StdConverter`], [`FnConverter`] with `Send + Sync` closures, or a custom [`Converter`]
 /// implementation.
 ///
@@ -1032,6 +1034,17 @@ impl<L, R, EL, ER> Converter<L, R> for BoxedFnConverter<L, R, EL, ER> {
 
     fn convert_to_right(&self, left: &L) -> Result<R, Self::ToRightError> {
         (self.to_right)(left)
+    }
+}
+
+impl<L, R, EL, ER> From<crate::sync::BoxedFnConverter<L, R, EL, ER>>
+    for BoxedFnConverter<L, R, EL, ER>
+{
+    fn from(converter: crate::sync::BoxedFnConverter<L, R, EL, ER>) -> Self {
+        Self {
+            to_left: converter.to_left,
+            to_right: converter.to_right,
+        }
     }
 }
 

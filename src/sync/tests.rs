@@ -1079,3 +1079,104 @@ fn test_sync_pair_try_extract_drop_and_panic_safety() {
     assert_eq!(pair.right_opt(), Some(&String::from("panic")));
     assert_eq!(pair.left_opt(), None);
 }
+
+#[test]
+fn test_sync_boxed_fn_converter_basic_and_debug() {
+    use crate::sync::{boxed_fn_converter, BoxedFnConverter};
+
+    let converter: BoxedFnConverter<i32, u8, Infallible, TryFromIntError> = boxed_fn_converter(
+        |u: &u8| -> Result<i32, Infallible> { Ok((*u as i32).wrapping_add(100)) },
+        |i: &i32| -> Result<u8, TryFromIntError> { i.wrapping_sub(100).try_into() },
+    );
+
+    assert_eq!(converter.convert_to_right(&150), Ok(50));
+    assert_eq!(converter.convert_to_left(&50), Ok(150));
+    assert!(converter.convert_to_right(&50).is_err());
+
+    let debug_str = format!("{converter:?}");
+    assert!(debug_str.contains("BoxedFnConverter"));
+    assert!(debug_str.contains("<boxed function>"));
+
+    let pair: Pair<i32, u8, BoxedFnConverter<i32, u8, Infallible, TryFromIntError>> =
+        Pair::from_right_conv(50u8, converter);
+    assert_eq!(pair.left(), &150);
+}
+
+#[test]
+fn test_sync_boxed_fn_converter_send_sync_and_multithreaded() {
+    use crate::sync::{boxed_fn_converter, BoxedFnConverter};
+    use ::std::sync::Arc;
+
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+
+    assert_send::<BoxedFnConverter<i32, String, std::num::ParseIntError, Infallible>>();
+    assert_sync::<BoxedFnConverter<i32, String, std::num::ParseIntError, Infallible>>();
+    // Even when L/R are !Send + !Sync, the boxed closures themselves are Send + Sync.
+    assert_send::<BoxedFnConverter<Rc<i32>, Rc<String>>>();
+    assert_sync::<BoxedFnConverter<Rc<i32>, Rc<String>>>();
+    assert_send::<Pair<i32, String, BoxedFnConverter<i32, String, std::num::ParseIntError>>>();
+    assert_sync::<Pair<i32, String, BoxedFnConverter<i32, String, std::num::ParseIntError>>>();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_conv = Arc::clone(&calls);
+    let converter = boxed_fn_converter(
+        move |s: &String| -> Result<i32, std::num::ParseIntError> {
+            calls_for_conv.fetch_add(1, Ordering::SeqCst);
+            std::thread::yield_now();
+            s.parse()
+        },
+        |i: &i32| -> Result<String, Infallible> { Ok(i.to_string()) },
+    );
+
+    type SharedPair = Pair<i32, String, BoxedFnConverter<i32, String, std::num::ParseIntError>>;
+    let pair: Arc<SharedPair> = Arc::new(Pair::from_right_conv("4242".to_string(), converter));
+
+    const THREADS: usize = 8;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let pair = Arc::clone(&pair);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                assert_eq!(pair.try_left(), Ok(&4242));
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pair.left_opt(), Some(&4242));
+}
+
+#[test]
+fn test_sync_boxed_fn_converter_into_unsync_and_reexports() {
+    use crate::sync::{boxed_fn_converter as sync_boxed, BoxedFnConverter as SyncBoxed};
+    use crate::unsync::{boxed_fn_converter as unsync_boxed, BoxedFnConverter as UnsyncBoxed};
+
+    let sync_conv: SyncBoxed<u8, i32, TryFromIntError, Infallible> = sync_boxed(
+        |i: &i32| -> Result<u8, TryFromIntError> { (*i - 100).try_into() },
+        |u: &u8| -> Result<i32, Infallible> { Ok((*u as i32) + 100) },
+    );
+
+    let unsync_conv: crate::BoxedFnConverter<u8, i32, TryFromIntError, Infallible> =
+        sync_conv.into();
+    assert_eq!(unsync_conv.convert_to_left(&142), Ok(42));
+    assert!(unsync_conv.convert_to_left(&50).is_err());
+    assert_eq!(unsync_conv.convert_to_right(&42), Ok(142));
+
+    let pair = UnsyncPair::from_right_conv(142i32, unsync_conv);
+    assert_eq!(pair.try_left(), Ok(&42u8));
+
+    // Verify `unsync::BoxedFnConverter` and `unsync::boxed_fn_converter` match root exports.
+    let reexported: UnsyncBoxed<u8, i32, TryFromIntError, Infallible> = unsync_boxed(
+        |i: &i32| -> Result<u8, TryFromIntError> { (*i).try_into() },
+        |u: &u8| -> Result<i32, Infallible> { Ok(*u as i32) },
+    );
+    let root_typed: crate::BoxedFnConverter<u8, i32, TryFromIntError, Infallible> = reexported;
+    assert_eq!(root_typed.convert_to_left(&7), Ok(7));
+}
