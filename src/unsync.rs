@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-threaded (`std::cell::OnceCell`-backed) [`Pair`] implementation.
+//! Single-threaded (`std::cell::OnceCell`-backed) [`Pair`] and [`BoxedFnConverter`] implementations.
 //!
-//! [`Pair`] is also re-exported at the crate root as [`cached_pair::Pair`](crate::Pair).
-//! If you need a thread-safe (`Sync`) variant that can be shared across threads,
-//! see [`sync::Pair`](crate::sync::Pair).
+//! [`Pair`], [`BoxedFnConverter`], and [`boxed_fn_converter()`] are also re-exported at the crate
+//! root as [`cached_pair::Pair`](crate::Pair),
+//! [`cached_pair::BoxedFnConverter`](crate::BoxedFnConverter), and
+//! [`cached_pair::boxed_fn_converter()`](crate::boxed_fn_converter).
+//! If you need thread-safe (`Send` / `Sync`) variants that can be shared across threads,
+//! see [`sync::Pair`](crate::sync::Pair) and
+//! [`sync::BoxedFnConverter`](crate::sync::BoxedFnConverter).
 
 use ::std::cell::OnceCell;
 
@@ -81,7 +85,7 @@ impl CellStorage for UnsyncCell {
 /// This caching can happen even in non-mutable methods.
 ///
 /// On the other hand, the optional getter methods like [`left_opt()`](Pair::left_opt) and [`right_opt()`](Pair::right_opt)
-/// do not use the converter and always return the original value, thus they can return `None`.
+/// do not use the converter and return the currently cached value if present, or `None` otherwise.
 ///
 /// This variant uses [`std::cell::OnceCell`] internally and is `!Sync`.
 /// For a thread-safe variant backed by [`std::sync::OnceLock`], use [`sync::Pair`](crate::sync::Pair).

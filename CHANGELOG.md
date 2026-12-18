@@ -1,3 +1,18 @@
+## [0.15.0]
+
+### Added
+
+- Added a thread-safe `sync::Pair` backed by `std::sync::OnceLock`, along with `sync` and `unsync` modules (`Pair` remains re-exported at the crate root).
+- Added `From` conversions between `Pair` (`unsync::Pair`) and `sync::Pair`, moving any already-cached value without invoking the converter.
+- Added thread-safe `sync::BoxedFnConverter` and `sync::boxed_fn_converter()`, re-exported `BoxedFnConverter` and `boxed_fn_converter()` in `unsync`, and implemented `From<sync::BoxedFnConverter>` for `BoxedFnConverter`.
+- Added an opt-in `nightly` Cargo feature to use `#![feature(once_cell_try)]` (`OnceLock::get_or_try_init`) directly in `sync::Pair` without the auxiliary `Mutex<()>`.
+
+### Changed
+
+- Removed internal `unsafe` code from `Pair` and improved drop/panic safety in `try_extract_*` methods.
+- Set `rust-version = "1.70"` in `Cargo.toml`.
+- Updated `PartialEq` self-comparison to use a single snapshot so reflexivity holds even under concurrent initialization.
+
 ## [0.14.0]
 
 ### Changed

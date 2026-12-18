@@ -25,12 +25,15 @@ use ::std::mem;
 #[cfg(feature = "itertools")]
 pub use ::itertools::EitherOrBoth;
 
-/// A simple enum that represents either a left or right value.
+/// A simple enum that represents a left value, a right value, or both.
 #[cfg(not(feature = "itertools"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EitherOrBoth<L, R> {
+    /// Both left and right values are present.
     Both(L, R),
+    /// Only the left value is present.
     Left(L),
+    /// Only the right value is present.
     Right(R),
 }
 
@@ -726,7 +729,7 @@ macro_rules! impl_pair_methods {
 
             /// Extracts and returns the right value if it exists.
             ///
-            /// If the right value is the only value in the pair, attempts to convert it to a left value before clearing.
+            /// If the right value is the only value in the pair, converts it to a left value before clearing.
             /// Returns None if the right value doesn't exist.
             /// This method is only available when the conversion is infallible.
             pub fn extract_right(&mut self) -> Option<R> {
@@ -769,7 +772,7 @@ macro_rules! impl_pair_methods {
 
             /// Extracts and returns the left value if it exists.
             ///
-            /// If the left value is the only value in the pair, attempts to convert it to a right value before clearing.
+            /// If the left value is the only value in the pair, converts it to a right value before clearing.
             /// Returns None if the left value doesn't exist.
             /// This method is only available when the conversion is infallible.
             pub fn extract_left(&mut self) -> Option<L> {
@@ -902,8 +905,9 @@ impl<F, G> Debug for FnConverter<F, G> {
 /// Creates a new [`FnConverter`] from two functions.
 ///
 /// This is a convenience function for creating a converter that uses closures for conversions.
-/// Note that the type of the converter is not descriptable if you use the closure as an argument.
-/// Use [`boxed_fn_converter()`] instead if you need a descriptable type.
+/// Note that the type of the converter is not nameable if you pass closures as arguments.
+/// Use [`boxed_fn_converter()`] (or [`sync::boxed_fn_converter()`](crate::sync::boxed_fn_converter)
+/// for a thread-safe `Send + Sync` converter) instead if you need a nameable type.
 ///
 /// # Example
 ///
@@ -951,11 +955,11 @@ type BoxedConvFn<In, Out, Err> = Box<dyn for<'a> Fn(&'a In) -> Result<Out, Err>>
 /// A converter that uses boxed closures for conversions.
 ///
 /// This is similar to [`FnConverter`] but uses trait objects,
-/// making its type always descriptable.
+/// making its type always nameable.
 ///
 /// Note that the boxed trait objects do not require `Send` or `Sync`, so `BoxedFnConverter`
 /// is `!Send` and `!Sync`. To share a [`sync::Pair`](crate::sync::Pair) across threads with a
-/// descriptable closure converter, use [`sync::BoxedFnConverter`](crate::sync::BoxedFnConverter)
+/// nameable closure converter, use [`sync::BoxedFnConverter`](crate::sync::BoxedFnConverter)
 /// (created via [`sync::boxed_fn_converter()`](crate::sync::boxed_fn_converter)), or use
 /// [`StdConverter`], [`FnConverter`] with `Send + Sync` closures, or a custom [`Converter`]
 /// implementation.
@@ -974,7 +978,7 @@ type BoxedConvFn<In, Out, Err> = Box<dyn for<'a> Fn(&'a In) -> Result<Out, Err>>
 ///     |u: &u8| -> Result<i32, Infallible> { Ok((*u as i32) + 100) },
 /// );
 ///
-/// // The type of the converter is descriptable! This is not the case with [`fn_converter()`].
+/// // The type of the converter is nameable! This is not the case with fn_converter().
 /// let pair: Pair<u8, i32, BoxedFnConverter<u8, i32, TryFromIntError, Infallible>> =
 ///     Pair::from_right_conv(142i32, converter);
 /// assert_eq!(pair.try_left(), Ok(&42u8));
@@ -996,7 +1000,11 @@ impl<L, R, EL, ER> Debug for BoxedFnConverter<L, R, EL, ER> {
 /// Creates a new [`BoxedFnConverter`] from two closures.
 ///
 /// This is a convenience function for creating a converter that uses boxed closures for conversions.
-/// The resulting converter has a descriptable type, unlike [`fn_converter()`].
+/// The resulting converter has a nameable type, unlike [`fn_converter()`].
+///
+/// Note that the returned [`BoxedFnConverter`] is `!Send` and `!Sync`. If you need a thread-safe
+/// (`Send + Sync`) boxed converter for [`sync::Pair`](crate::sync::Pair), use
+/// [`sync::boxed_fn_converter()`](crate::sync::boxed_fn_converter) instead.
 ///
 /// # Example
 ///

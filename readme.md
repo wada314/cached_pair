@@ -1,4 +1,4 @@
-[![Crates.io Version](https://img.shields.io/crates/v/cached_pair)](https://crates.io/crates/cached-pair)
+[![Crates.io Version](https://img.shields.io/crates/v/cached-pair)](https://crates.io/crates/cached-pair)
 [![docs.rs](https://img.shields.io/docsrs/cached-pair)](https://docs.rs/cached-pair/latest/cached_pair/)
 
 # cached-pair
@@ -109,7 +109,11 @@ Like `std::sync::OnceLock`, `sync::Pair<L, R, C>` implements `Send` when `L, R, 
 types on a single thread. `Pair` and `sync::Pair` also implement `From` for each other, moving
 any already-cached value without invoking the converter.
 
-### Features
+If you need a nameable closure converter type that can also be shared across threads, use
+`cached_pair::sync::BoxedFnConverter` (created via `cached_pair::sync::boxed_fn_converter()`)
+instead of `cached_pair::BoxedFnConverter`, which is `!Send` and `!Sync`.
+
+## Features
 
 - `itertools`: Re-exports `itertools::EitherOrBoth` instead of using the built-in `EitherOrBoth` enum.
 - `nightly`: Uses `#![feature(once_cell_try)]` (`OnceLock::get_or_try_init`) directly, avoiding the auxiliary `Mutex<()>` inside `sync::Pair`. Requires a nightly Rust toolchain (do not enable `--all-features` on stable).

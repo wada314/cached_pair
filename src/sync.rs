@@ -233,7 +233,7 @@ type BoxedSyncConvFn<In, Out, Err> = Box<dyn for<'a> Fn(&'a In) -> Result<Out, E
 /// A thread-safe converter that uses boxed `Send + Sync` closures for conversions.
 ///
 /// This is the thread-safe counterpart to [`cached_pair::BoxedFnConverter`](crate::BoxedFnConverter),
-/// allowing [`sync::Pair`](Pair) with a descriptable closure converter type to be sent and shared
+/// allowing [`sync::Pair`](Pair) with a nameable closure converter type to be sent and shared
 /// across threads (for example, inside [`std::sync::Arc`]).
 ///
 /// This type implements `Send` and `Sync`, and can also be converted into
@@ -284,7 +284,7 @@ impl<L, R, EL, ER> Debug for BoxedFnConverter<L, R, EL, ER> {
 ///
 /// This is the thread-safe counterpart to
 /// [`cached_pair::boxed_fn_converter()`](crate::boxed_fn_converter).
-/// The resulting converter has a descriptable type and implements `Send + Sync`.
+/// The resulting converter has a nameable type and implements `Send + Sync`.
 ///
 /// # Example
 ///

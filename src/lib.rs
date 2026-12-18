@@ -27,6 +27,11 @@
 //! Both types implement `From` for each other, moving any already-cached value between storage
 //! modes without invoking the converter.
 //!
+//! For type-erased closure converters with a nameable type, use [`BoxedFnConverter`] /
+//! [`boxed_fn_converter()`] (also re-exported in [`unsync`]) for single-threaded usage, or
+//! [`sync::BoxedFnConverter`] / [`sync::boxed_fn_converter()`] for thread-safe (`Send + Sync`)
+//! usage.
+//!
 //! # Features
 //!
 //! - `itertools`: Re-exports `itertools::EitherOrBoth` instead of defining a local [`EitherOrBoth`].
